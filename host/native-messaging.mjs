@@ -1,7 +1,10 @@
 /**
  * Exact Firefox / Floorp Native Messaging binary framing.
  * Format: 4-byte unsigned 32-bit little-endian byte length followed by UTF-8 JSON payload.
- * Enforces Firefox's 1 MiB message limit strictly to prevent OOM / memory-exhaustion leaks.
+ * Hardened against framing DoS & deadlocks:
+ *  - Consumes frame bytes BEFORE JSON.parse so corrupt JSON never wedges or grows #buffer
+ *  - Dispatches decoded frames concurrently so coalesced agent.run + RPC reply never deadlock
+ *  - Handles outputStream 'error' (EPIPE) cleanly without crashing Node
  */
 
 import { MAX_NATIVE_MESSAGE_BYTES } from '../protocol/schema.mjs';
@@ -17,10 +20,6 @@ export function encodeNativeMessage(payload, maxBytes = MAX_NATIVE_MESSAGE_BYTES
   return Buffer.concat([header, body]);
 }
 
-/**
- * Incremental streaming decoder for length-prefixed Native Messaging frames.
- * Handles arbitrary chunk splits, coalesced frames, and releases consumed buffers immediately.
- */
 export class NativeMessageDecoder {
   #maxBytes;
   #buffer = Buffer.alloc(0);
@@ -42,17 +41,24 @@ export class NativeMessageDecoder {
       const msgLen = this.#buffer.readUInt32LE(0);
       if (msgLen === 0 || msgLen > this.#maxBytes) {
         this.#buffer = Buffer.alloc(0);
-        throw new RangeError(`Invalid Native Messaging frame length: ${msgLen} (max ${this.#maxBytes})`);
+        const err = new RangeError(`Invalid Native Messaging frame length: ${msgLen} (max ${this.#maxBytes})`);
+        err.fatalFraming = true;
+        throw err;
       }
       if (this.#buffer.length < 4 + msgLen) {
         break;
       }
-      const slice = this.#buffer.subarray(4, 4 + msgLen);
-      const parsed = JSON.parse(slice.toString('utf8'));
-      messages.push(parsed);
-      // Copy remainder into a fresh tight buffer so old slabs are eligible for GC immediately
+      // Consume frame bytes BEFORE JSON.parse so malformed JSON can NEVER wedge the decoder!
+      const payloadBuf = Buffer.from(this.#buffer.subarray(4, 4 + msgLen));
       const remaining = this.#buffer.length - (4 + msgLen);
       this.#buffer = remaining > 0 ? Buffer.from(this.#buffer.subarray(4 + msgLen)) : Buffer.alloc(0);
+
+      try {
+        messages.push(JSON.parse(payloadBuf.toString('utf8')));
+      } catch (parseErr) {
+        parseErr.malformedJsonFrame = true;
+        throw parseErr;
+      }
     }
     return messages;
   }
@@ -63,24 +69,48 @@ export class NativeMessageDecoder {
 }
 
 export function attachNativeMessagingStreams(inputStream, outputStream, onMessage, options = {}) {
-  const decoder = new NativeMessageDecoder(options.maxBytes ?? MAX_NATIVE_MESSAGE_BYTES);
-  const onData = async (chunk) => {
+  const maxBytes = options.maxBytes ?? MAX_NATIVE_MESSAGE_BYTES;
+  const decoder = new NativeMessageDecoder(maxBytes);
+  let detached = false;
+
+  const onOutputError = (err) => {
+    options.onError?.(err);
+  };
+  outputStream.on('error', onOutputError);
+
+  const onData = (chunk) => {
+    if (detached) return;
+    let frames;
     try {
-      const frames = decoder.push(chunk);
-      for (const frame of frames) {
-        const reply = await onMessage(frame);
-        if (reply !== undefined) {
-          outputStream.write(encodeNativeMessage(reply, options.maxBytes ?? MAX_NATIVE_MESSAGE_BYTES));
-        }
-      }
+      frames = decoder.push(chunk);
     } catch (err) {
       options.onError?.(err);
+      if (err?.fatalFraming) {
+        detached = true;
+        inputStream.off('data', onData);
+      }
+      return;
+    }
+
+    // Dispatch each decoded frame independently so long-running browser-initiated
+    // calls (like agent.run) never block RPC responses coalesced in the same chunk.
+    for (const frame of frames) {
+      Promise.resolve()
+        .then(() => onMessage(frame))
+        .then((reply) => {
+          if (detached || reply === undefined || outputStream.destroyed || outputStream.writableEnded) return;
+          outputStream.write(encodeNativeMessage(reply, maxBytes));
+        })
+        .catch((err) => options.onError?.(err));
     }
   };
+
   inputStream.on('data', onData);
   return {
     detach() {
+      detached = true;
       inputStream.off('data', onData);
+      outputStream.off('error', onOutputError);
       decoder.reset();
     },
   };

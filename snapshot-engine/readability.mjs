@@ -1,11 +1,16 @@
 /**
  * Pure zero-dependency Readability -> Agent-Friendly Markdown extractor.
  * Strips <script>, <style>, <svg>, <noscript>, boilerplate <nav>/<footer>/<aside>,
- * HTML comments, data URIs, and layout div soup, returning compact Markdown + numbered link index.
+ * preserves <code>/<pre> literals (no entity double-decoding before tag strip),
+ * preserves links inside headings, handles multi-<article> pages, deduplicates <=40 links,
+ * and enforces strict finite maxChars truncation.
  */
 
-import { sanitizeControlChars } from '../protocol/schema.mjs';
+import { clampFiniteInt, sanitizeControlChars } from '../protocol/schema.mjs';
 import { computeSavingsReport } from './tokenizer.mjs';
+
+const MAX_LINKS = 40;
+const UNSAFE_SCHEME_RE = /^(?:javascript|data|vbscript):/i;
 
 const ENTITIES = {
   amp: '&',
@@ -37,16 +42,16 @@ export function decodeHtmlEntities(input) {
 
 function stripNoisyBlocks(html, keepChrome) {
   let out = String(html);
-  // Strip comments and non-content elements
   out = out.replace(/<!--[\s\S]*?-->/g, ' ');
   out = out.replace(/<(script|style|noscript|template|svg|canvas|iframe|head)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
-  if (!keepChrome) {
-    // Strip boilerplate landmarks when main/article exists
-    if (/<(?:main|article)\b/i.test(out)) {
-      out = out.replace(/<(nav|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
-    }
+  if (!keepChrome && /<(?:main|article)\b/i.test(out)) {
+    out = out.replace(/<(nav|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
   }
   return out;
+}
+
+function normalizeInline(text) {
+  return sanitizeControlChars(text).replace(/\s+/g, ' ').trim();
 }
 
 function extractTitle(html) {
@@ -57,15 +62,31 @@ function extractTitle(html) {
   return '';
 }
 
-function normalizeInline(text) {
-  return sanitizeControlChars(text).replace(/\s+/g, ' ').trim();
-}
-
 function extractMainFragment(html) {
   const mainMatch = /<main\b[^>]*>([\s\S]*?)<\/main>/i.exec(html);
   if (mainMatch?.[1]) return mainMatch[1];
-  const articleMatch = /<article\b[^>]*>([\s\S]*?)<\/article>/i.exec(html);
-  if (articleMatch?.[1]) return articleMatch[1];
+
+  // Collect all top-level <article> blocks (avoid dropping items #2..N on feeds/threads)
+  const articles = [];
+  const articleTagRe = /<\/?article\b[^>]*>/gi;
+  let depth = 0;
+  let startIdx = -1;
+  let m;
+  while ((m = articleTagRe.exec(html)) !== null) {
+    const isClose = m[0].startsWith('</');
+    if (!isClose) {
+      if (depth === 0) startIdx = m.index + m[0].length;
+      depth++;
+    } else if (depth > 0) {
+      depth--;
+      if (depth === 0 && startIdx >= 0) {
+        articles.push(html.slice(startIdx, m.index));
+        startIdx = -1;
+      }
+    }
+  }
+  if (articles.length > 0) return articles.join('\n\n');
+
   const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html);
   if (bodyMatch?.[1]) return bodyMatch[1];
   return html;
@@ -75,7 +96,7 @@ function extractMainFragment(html) {
  * Convert raw HTML into token-efficient reading Markdown with a deduplicated link index.
  */
 export function extractReadableMarkdown(rawHtml, options = {}) {
-  const maxChars = options.maxChars ?? 16_000;
+  const maxChars = clampFiniteInt(options.maxChars, 16_000, 64, 128_000, 'maxChars');
   const keepChrome = Boolean(options.keepChrome);
   const url = options.url ?? '';
 
@@ -85,13 +106,17 @@ export function extractReadableMarkdown(rawHtml, options = {}) {
 
   const links = [];
   const linkIndexByHref = new Map();
-  const registerLink = (href, label) => {
-    const cleanHref = normalizeInline(decodeHtmlEntities(href));
-    if (!cleanHref || cleanHref.startsWith('javascript:') || cleanHref.startsWith('data:')) {
+  const registerLink = (hrefRaw, label) => {
+    const cleanHref = normalizeInline(decodeHtmlEntities(hrefRaw));
+    if (!cleanHref || UNSAFE_SCHEME_RE.test(cleanHref)) {
       return label;
     }
     let idx = linkIndexByHref.get(cleanHref);
     if (idx === undefined) {
+      if (links.length >= MAX_LINKS) {
+        // Never emit dangling [41]+ references that will not appear in ## Links
+        return label || cleanHref;
+      }
       idx = links.length + 1;
       linkIndexByHref.set(cleanHref, idx);
       links.push({ index: idx, href: cleanHref, label: label || cleanHref });
@@ -101,62 +126,66 @@ export function extractReadableMarkdown(rawHtml, options = {}) {
 
   let md = fragment;
 
-  // Preserve code blocks cleanly
-  const codeBlocks = [];
+  // 1. Protect <pre> and <code> blocks BEFORE tag stripping or entity decoding so
+  // literal examples like <code>&lt;div&gt;</code> are never destroyed or double-decoded!
+  const protectedSlots = [];
+  const stash = (rendered) => {
+    const token = `\uE000SLOT${protectedSlots.length}\uE001`;
+    protectedSlots.push(rendered);
+    return token;
+  };
+
   md = md.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_m, inner) => {
     const code = sanitizeControlChars(decodeHtmlEntities(inner.replace(/<[^>]+>/g, ''))).trim();
-    const slot = `\uE000CODE${codeBlocks.length}\uE001`;
-    codeBlocks.push(`\n\`\`\`\n${code}\n\`\`\`\n`);
-    return slot;
+    return stash(`\n\`\`\`\n${code}\n\`\`\`\n`);
   });
 
-  // Inline code
   md = md.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_m, inner) => {
     const text = normalizeInline(decodeHtmlEntities(inner.replace(/<[^>]+>/g, '')));
-    return text ? `\`${text}\`` : '';
+    return text ? stash(`\`${text}\``) : '';
   });
 
-  // Headings h1..h6
-  md = md.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl, inner) => {
-    const text = normalizeInline(decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' ')));
-    return text ? `\n${'#'.repeat(Number(lvl))} ${text}\n` : '';
-  });
-
-  // Links with deduplicated numeric references to save huge URL tokens
+  // 2. Extract links BEFORE headings so links inside <h1>..<h6> are preserved!
   md = md.replace(/<a\b[^>]*href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi,
     (_m, h1, h2, h3, inner) => {
       const href = h1 ?? h2 ?? h3 ?? '';
-      const label = normalizeInline(decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' ')));
-      return registerLink(href, label);
+      const label = normalizeInline(inner.replace(/<[^>]+>/g, ' '));
+      return stash(registerLink(href, decodeHtmlEntities(label)));
     });
 
-  // Simple table rows
+  // 3. Headings h1..h6 (leaving protected link/code slots intact!)
+  md = md.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl, inner) => {
+    const text = normalizeInline(inner.replace(/<[^>]+>/g, ' '));
+    return text ? `\n${'#'.repeat(Number(lvl))} ${text}\n` : '';
+  });
+
+  // 4. Table rows
   md = md.replace(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi, (_m, rowInner) => {
     const cells = [];
     rowInner.replace(/<(?:td|th)\b[^>]*>([\s\S]*?)<\/(?:td|th)>/gi, (_cm, cellInner) => {
-      cells.push(normalizeInline(decodeHtmlEntities(cellInner.replace(/<[^>]+>/g, ' '))));
+      cells.push(normalizeInline(cellInner.replace(/<[^>]+>/g, ' ')));
       return '';
     });
     return cells.length > 0 ? `\n| ${cells.join(' | ')} |\n` : '';
   });
 
-  // List items
+  // 5. List items
   md = md.replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_m, inner) => {
-    const text = normalizeInline(decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' ')));
+    const text = normalizeInline(inner.replace(/<[^>]+>/g, ' '));
     return text ? `\n- ${text}` : '';
   });
 
-  // Block separators
+  // 6. Block separators, then strip remaining tags, THEN single-pass entity decode!
   md = md.replace(/<\/?(?:p|div|section|article|blockquote|header|hr|br|ul|ol|table|dl|dt|dd)\b[^>]*>/gi, '\n');
-
-  // Strip remaining tags
   md = md.replace(/<[^>]+>/g, ' ');
   md = decodeHtmlEntities(md);
 
-  // Restore code blocks
-  md = md.replace(/\uE000CODE(\d+)\uE001/g, (_m, idx) => codeBlocks[Number(idx)] ?? '');
+  // 7. Restore protected <pre>, <code>, and link slots after tag stripping & entity decode
+  // Repeat once in case a link slot was inside a heading or nested inline container
+  for (let pass = 0; pass < 2; pass++) {
+    md = md.replace(/\uE000SLOT(\d+)\uE001/g, (_m, idx) => protectedSlots[Number(idx)] ?? '');
+  }
 
-  // Clean whitespace lines
   const lines = md
     .split(/\r?\n/)
     .map(l => sanitizeControlChars(l).replace(/[ \t]+/g, ' ').trimEnd())
@@ -169,13 +198,15 @@ export function extractReadableMarkdown(rawHtml, options = {}) {
 
   let body = [...headerLines, ...lines].join('\n').trim();
   if (links.length > 0) {
-    const refLines = links.slice(0, 40).map(l => `[${l.index}] ${l.href}`);
+    const refLines = links.map(l => `[${l.index}] ${l.href}`);
     body += `\n\n## Links\n${refLines.join('\n')}`;
   }
 
   let truncated = false;
   if (body.length > maxChars) {
-    body = `${body.slice(0, Math.max(200, maxChars - 36)).trimEnd()}\n...[truncated at ${maxChars} chars]`;
+    const suffix = `\n...[truncated]`;
+    const cut = Math.max(0, maxChars - suffix.length);
+    body = cut > 0 ? `${body.slice(0, cut).trimEnd()}${suffix}`.slice(0, maxChars) : body.slice(0, maxChars);
     truncated = true;
   }
 

@@ -1,6 +1,7 @@
 let state = null;
 let currentView = 'act';
 let lastDiffText = '';
+const SESSION_TOKEN = document.querySelector('meta[name="agent-token"]')?.getAttribute('content') ?? '';
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -19,24 +20,30 @@ function el(tag, attrs = {}, children = []) {
 async function rpc(method, params = {}) {
   const res = await fetch('/api/rpc', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Agent-Token': SESSION_TOKEN },
     body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method, params }),
   });
-  return res.json();
+  const data = await res.json().catch(() => ({ error: { message: `HTTP ${res.status}` } }));
+  if (!res.ok && !data.error) return { error: { message: `HTTP ${res.status}` } };
+  return data;
 }
 
 function renderTokenBars(readSavings, actSavings, diffTokens) {
   const container = document.getElementById('token-bars');
   container.replaceChildren();
-  const maxVal = Math.max(1, readSavings.rawTokens);
+  if (!readSavings && !actSavings) {
+    container.appendChild(el('p', { className: 'muted', textContent: 'Live token savings metrics unavailable for current empty tab.' }));
+    return;
+  }
+  const rawBase = Math.max(1, readSavings?.rawTokens ?? actSavings?.rawTokens ?? 1);
   const rows = [
-    { label: 'Raw HTML', val: readSavings.rawTokens, color: 'var(--bar-raw)' },
-    { label: 'Readability MD', val: readSavings.compactTokens, color: 'var(--bar-read)' },
-    { label: '@eN ARIA Tree', val: actSavings.compactTokens, color: 'var(--bar-act)' },
+    { label: 'Raw HTML (est)', val: rawBase, color: 'var(--bar-raw)' },
+    ...(readSavings ? [{ label: 'Readability MD', val: readSavings.compactTokens, color: 'var(--bar-read)' }] : []),
+    ...(actSavings ? [{ label: '@eN ARIA Tree', val: actSavings.compactTokens, color: 'var(--bar-act)' }] : []),
     ...(diffTokens !== null ? [{ label: 'Turn Diff', val: diffTokens, color: 'var(--bar-diff)' }] : []),
   ];
   for (const r of rows) {
-    const pct = Math.max(2, Math.round((r.val / maxVal) * 100));
+    const pct = Math.max(2, Math.min(100, Math.round((r.val / rawBase) * 100)));
     const fill = el('div', { className: 'bar-fill' });
     fill.style.width = `${pct}%`;
     fill.style.background = r.color;
@@ -52,10 +59,10 @@ function renderSnapshotText() {
   if (!state) return;
   const query = document.getElementById('node-search').value.trim().toLowerCase();
   const raw = currentView === 'read'
-    ? state.readView.markdown
+    ? (state.readView?.markdown ?? '(No readable tab loaded)')
     : currentView === 'diff'
       ? (lastDiffText || 'Click "Turn Diff" or analyze a mutation to inspect incremental token diff.')
-      : state.actView.text;
+      : (state.actView?.text ?? '(No snapshot loaded)');
   const filtered = query
     ? raw.split('\n').filter(line => line.toLowerCase().includes(query)).join('\n') || '(No lines match filter)'
     : raw;
@@ -71,7 +78,7 @@ function renderInspector() {
   if (domain === 'containers') {
     body.appendChild(el('p', { className: 'muted', textContent: `${state.containers.length} Firefox/Floorp containers · ${state.cookies.length} scoped cookie(s)` }));
     for (const c of state.containers) {
-      const scopedCookies = state.cookies.filter(k => k.cookieStoreId === c.cookieStoreId);
+      const scopedCookies = state.cookies.filter(k => (k.cookieStoreId ?? k.storeId) === c.cookieStoreId);
       body.appendChild(el('div', { className: 'item-card' }, [
         el('div', { className: 'item-head' }, [
           el('span', { textContent: c.name }),
@@ -85,13 +92,13 @@ function renderInspector() {
   }
 
   if (domain === 'har') {
-    const s = state.harStats;
+    const s = state.harStats ?? { currentEntries: 0, maxEntries: 500, currentBytes: 0, maxTotalBytes: 1, evictedTotal: 0 };
     body.appendChild(el('p', {
       className: 'muted',
       textContent: `Ring ceiling: ${s.currentEntries}/${s.maxEntries} entries · ${Math.round(s.currentBytes / 1024)}/${Math.round(s.maxTotalBytes / 1024)} KiB · evicted=${s.evictedTotal}`,
     }));
-    for (const entry of state.harEntries) {
-      const ok = entry.response.status < 400;
+    for (const entry of state.harEntries ?? []) {
+      const ok = (entry.response?.status ?? 0) < 400;
       body.appendChild(el('div', { className: 'item-card' }, [
         el('div', { className: 'item-head' }, [
           el('span', { textContent: `${entry.request.method} ${entry.response.status}` }),
@@ -105,26 +112,26 @@ function renderInspector() {
   }
 
   if (domain === 'prefs') {
-    for (const p of state.prefs) {
+    for (const p of state.prefs ?? []) {
       body.appendChild(el('div', { className: 'item-card' }, [
         el('div', { className: 'item-head' }, [
           el('span', { textContent: p.name }),
           el('span', { className: 'pill pill-ok', textContent: p.type }),
         ]),
-        el('div', { className: 'mono', textContent: `value = ${JSON.stringify(p.value)}` }),
+        el('div', { className: 'mono', textContent: `value = ${JSON.stringify(p.value)} · userBranch=${Boolean(p.hasUserValue)}` }),
       ]));
     }
     return;
   }
 
   if (domain === 'addons') {
-    for (const a of state.addons) {
+    for (const a of state.addons ?? []) {
       body.appendChild(el('div', { className: 'item-card' }, [
         el('div', { className: 'item-head' }, [
           el('span', { textContent: `${a.name} v${a.version}` }),
           el('span', { className: `pill ${a.enabled ? 'pill-ok' : 'pill-warn'}`, textContent: a.enabled ? 'enabled' : 'disabled' }),
         ]),
-        el('div', { className: 'mono', textContent: `id=${a.id} · source=${a.sourcePath}` }),
+        el('div', { className: 'mono', textContent: `id=${a.id} · source=${a.sourcePath ?? 'profile'}` }),
       ]));
     }
     return;
@@ -140,19 +147,29 @@ function renderInspector() {
 }
 
 async function loadState() {
-  const res = await fetch('/api/state');
+  const res = await fetch('/api/state', { headers: { 'X-Agent-Token': SESSION_TOKEN } });
+  if (!res.ok) {
+    document.getElementById('agent-result').textContent = `Failed to load workbench state (HTTP ${res.status})`;
+    return;
+  }
   state = await res.json();
 
-  document.getElementById('kpi-read-save').textContent = `${state.readView.savings.reductionPercent}%`;
-  document.getElementById('kpi-read-sub').textContent = `${state.readView.savings.compactTokens} vs ${state.readView.savings.rawTokens} tok`;
-  document.getElementById('kpi-act-save').textContent = `${state.actView.savings.reductionPercent}%`;
-  document.getElementById('kpi-act-sub').textContent = `${state.actView.nodes.length} refs · ${state.actView.savings.compactTokens} tok`;
-  document.getElementById('kpi-har-mem').textContent = `${state.harStats.utilizationPercent}%`;
-  document.getElementById('kpi-har-sub').textContent = `${state.harStats.currentEntries}/${state.harStats.maxEntries} entries · evicted ${state.harStats.evictedTotal}`;
-  document.getElementById('kpi-refs').textContent = String(state.memory.activeRefCount);
-  document.getElementById('kpi-tabs-sub').textContent = `${state.memory.tabsTotal} tabs (${state.memory.tabsDiscarded} discarded)`;
+  const readSav = state.readView?.savings ?? null;
+  const actSav = state.actView?.savings ?? null;
+  const har = state.harStats ?? { currentEntries: 0, maxEntries: 500, currentBytes: 0, maxTotalBytes: 1, evictedTotal: 0, utilizationPercent: 0 };
+  const mem = state.memory ?? { activeRefCount: 0, tabsTotal: 0, tabsDiscarded: 0 };
 
-  renderTokenBars(state.readView.savings, state.actView.savings, null);
+  document.getElementById('kpi-read-save').textContent = readSav ? `${readSav.reductionPercent}%` : 'n/a';
+  document.getElementById('kpi-read-sub').textContent = readSav ? `${readSav.compactTokens} vs ${readSav.rawTokens} tok` : 'live Gecko tab';
+  document.getElementById('kpi-act-save').textContent = actSav ? `${actSav.reductionPercent}%` : 'n/a';
+  document.getElementById('kpi-act-sub').textContent = actSav ? `${state.actView?.nodes?.length ?? 0} refs · ${actSav.compactTokens} tok` : `${state.actView?.nodes?.length ?? 0} refs`;
+  const utilPct = har.utilizationPercent ?? Number(((har.currentBytes / Math.max(1, har.maxTotalBytes)) * 100).toFixed(2));
+  document.getElementById('kpi-har-mem').textContent = `${utilPct}%`;
+  document.getElementById('kpi-har-sub').textContent = `${har.currentEntries}/${har.maxEntries} entries · evicted ${har.evictedTotal}`;
+  document.getElementById('kpi-refs').textContent = String(mem.activeRefCount ?? state.actView?.nodes?.length ?? 0);
+  document.getElementById('kpi-tabs-sub').textContent = `${mem.tabsTotal ?? state.tabs?.length ?? 0} tabs (${mem.tabsDiscarded ?? 0} discarded)`;
+
+  renderTokenBars(readSav, actSav, null);
   renderSnapshotText();
   renderInspector();
 }
@@ -166,12 +183,12 @@ document.querySelectorAll('.seg-btn').forEach((btn) => {
     btn.classList.add('is-active');
     btn.setAttribute('aria-selected', 'true');
     currentView = btn.dataset.view;
-    if (currentView === 'diff' && state) {
-      const tabId = state.tabs[0]?.tabId ?? 1;
+    if (currentView === 'diff' && state?.tabs?.length > 0) {
+      const tabId = state.tabs[0].tabId;
       const diffRes = await rpc('page.diff', { tabId });
       lastDiffText = diffRes.result?.text ?? '';
       const diffTok = diffRes.result?.tokenSavingsVsFull?.diffTokens ?? null;
-      renderTokenBars(state.readView.savings, state.actView.savings, diffTok);
+      renderTokenBars(state.readView?.savings ?? null, state.actView?.savings ?? null, diffTok);
     }
     renderSnapshotText();
   });
@@ -189,15 +206,15 @@ document.getElementById('theme-btn').addEventListener('click', (e) => {
 });
 
 document.getElementById('run-agent-btn').addEventListener('click', async () => {
-  if (!state) return;
-  const tabId = state.tabs[0]?.tabId ?? 1;
+  if (!state?.tabs?.length) return;
+  const tabId = state.tabs[0].tabId;
   const reply = await rpc('agent.run', { tabId, prompt: 'Inspect failed HAR requests and summarize tab', viewMode: currentView });
   document.getElementById('agent-result').textContent = reply.result?.summary ?? JSON.stringify(reply.error);
 });
 
 document.getElementById('handoff-btn').addEventListener('click', async () => {
-  if (!state) return;
-  const tabId = state.tabs[0]?.tabId ?? 1;
+  if (!state?.tabs?.length) return;
+  const tabId = state.tabs[0].tabId;
   const reply = await rpc('tabs.handoffHuman', { tabId, reason: 'Human authentication / verification requested' });
   document.getElementById('agent-result').textContent = reply.result?.surfaced
     ? `Surfaced tab ${tabId} to visible window at ${reply.result.surfacedAt}`
@@ -210,8 +227,8 @@ document.getElementById('hibernate-btn').addEventListener('click', async () => {
   await loadState();
 });
 
-const GATE_SAMPLE = `<html><head><title>Just a moment...</title></head><body><main><h1>Verify you are human</h1><p>Complete the security captcha to continue.</p><iframe src="https://challenges.example/turnstile"></iframe></main></body></html>`;
-const MODAL_SAMPLE = `<html><head><title>Dashboard</title><style>${'.noise{margin:0}'.repeat(30)}</style></head><body><main><h1>Billing</h1><button aria-label="Export CSV">Export CSV</button><div role="dialog" aria-modal="true" aria-label="Cookie Preferences"><button data-in-modal="true" aria-label="Accept essential">Accept essential</button></div></main></body></html>`;
+const GATE_SAMPLE = `<html><head><title>Just a moment...</title></head><body><main><h1>Verify you are human</h1><p>Complete the security captcha to continue.</p><iframe src="https://challenges.cloudflare.com/turnstile"></iframe></main></body></html>`;
+const MODAL_SAMPLE = `<html><head><title>Dashboard</title><style>${'.noise{margin:0}'.repeat(30)}</style></head><body><main><h1>Billing</h1><button aria-label="Export CSV">Export CSV</button><dialog open aria-label="Cookie Preferences"><button aria-label="Accept essential">Accept essential</button></dialog></main></body></html>`;
 
 document.getElementById('load-gate-sample').addEventListener('click', () => {
   document.getElementById('sandbox-html').value = GATE_SAMPLE;
@@ -225,12 +242,16 @@ document.getElementById('analyze-html-btn').addEventListener('click', async () =
   if (!html) return;
   const res = await fetch('/api/sandbox/analyze', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Agent-Token': SESSION_TOKEN },
     body: JSON.stringify({ html }),
   });
-  const data = await res.json();
   const box = document.getElementById('sandbox-summary');
   box.replaceChildren();
+  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (!res.ok || data.error) {
+    box.appendChild(el('span', { className: 'pill pill-danger', textContent: String(data.error ?? `HTTP ${res.status}`) }));
+    return;
+  }
   if (data.act?.humanGate?.detected) {
     box.appendChild(el('span', { className: 'pill pill-warn', textContent: 'Human Gate Detected -> Handoff to Visible Window' }));
   }

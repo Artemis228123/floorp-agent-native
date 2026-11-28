@@ -1,7 +1,7 @@
 /**
- * Fast, deterministic token estimator for measuring agent context savings
- * across Raw HTML vs Readability Markdown vs Compact @eN ARIA vs Incremental Diff.
- * Uses a conservative BPE-like heuristic (~3.7 chars per token for prose, ~2.8 for markup/punctuation).
+ * Fast, deterministic heuristic token estimator (BPE-like approximation) for measuring
+ * agent context savings across Raw HTML vs Readability Markdown vs Compact @eN ARIA vs Diff.
+ * Reports both clamped reductionPercent and signed tokenDelta (negative = savings, positive = expansion).
  */
 
 export function estimateTokens(text) {
@@ -12,12 +12,10 @@ export function estimateTokens(text) {
   const len = s.length;
   while (i < len) {
     const ch = s.charCodeAt(i);
-    // Whitespace run
     if (ch <= 32) {
       while (i < len && s.charCodeAt(i) <= 32) i++;
       continue;
     }
-    // Word / alphanumeric identifier
     if ((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95) {
       const start = i;
       while (i < len) {
@@ -29,7 +27,6 @@ export function estimateTokens(text) {
       tokens += wordLen <= 6 ? 1 : Math.ceil(wordLen / 4);
       continue;
     }
-    // Punctuation / angle brackets / symbols (expensive in HTML!)
     const start = i;
     while (i < len) {
       const c = s.charCodeAt(i);
@@ -46,13 +43,16 @@ export function computeSavingsReport(rawHtml, compactText) {
   const compactChars = compactText.length;
   const rawTokens = estimateTokens(rawHtml);
   const compactTokens = estimateTokens(compactText);
+  const tokenDelta = compactTokens - rawTokens; // negative = saved, positive = expanded
   const savedTokens = Math.max(0, rawTokens - compactTokens);
   const reductionPercent = rawTokens > 0 ? Number(((savedTokens / rawTokens) * 100).toFixed(2)) : 0;
   return {
+    estimator: 'heuristic-bpe-approx',
     rawChars,
     compactChars,
     rawTokens,
     compactTokens,
+    tokenDelta,
     savedTokens,
     reductionPercent,
   };

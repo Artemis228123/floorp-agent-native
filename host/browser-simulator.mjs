@@ -1,19 +1,17 @@
 /**
- * High-fidelity in-process Floorp / Gecko Native Control Runtime.
- * Implements the exact same 28-method JSON-RPC contract as addon/background.js
- * + addon/experiment/api.js + addon/actors/AgentNativeChild.sys.mjs so that:
- *  - Every CLI command, MCP tool, IPC daemon call, and interactive workbench demo
- *    works deterministically offline with zero external dependencies.
- *  - Multi-thousand-cycle memory leak soak benchmarks can stress-test the exact
- *    WeakMap ref-registry, HAR ring buffer, snapshot cache eviction, and tab hibernation logic.
+ * Offline Node.js Simulator Runtime implementing the Gecko Agent-Native JSON-RPC contract.
+ * Enforces container scope where targets resolve, password redaction, NaN-proof bounds,
+ * monotonic preference snapshot IDs, non-mutating peek/list endpoints, and UNC/allowlist path validation.
  */
 
 import { BoundedHarRingBuffer } from '../har-buffer/ring-buffer.mjs';
 import { ALL_CAPABILITIES, createCapabilityPolicy } from '../protocol/capabilities.mjs';
 import {
+  clampFiniteInt,
   createErrorResponse,
   createResponse,
   ERROR_CODES,
+  MAX_RAW_HTML_BYTES,
   METHODS,
   PROTOCOL_VERSION,
   validateIncomingRequest,
@@ -38,6 +36,7 @@ const DEFAULT_DEMO_HTML = `<!doctype html>
     <div class="toolbar">
       <input type="search" name="q" aria-label="Filter orders" placeholder="Search order ID..." value="">
       <select name="status" aria-label="Status filter"><option value="all">All</option><option value="failed">Failed</option></select>
+      <input type="checkbox" name="dryrun" aria-label="Dry run only">
       <button type="button" aria-label="Replay selected">Replay selected</button>
       <button type="button" disabled aria-label="Delete archive">Delete archive</button>
     </div>
@@ -53,45 +52,87 @@ const DEFAULT_DEMO_HTML = `<!doctype html>
 </body>
 </html>`;
 
+function validateAddonPath(filePath, temporary, allowedAddonDirs = []) {
+  if (typeof filePath !== 'string' || filePath.trim() === '' || filePath.includes('\0')) {
+    throw new Error('Add-on filePath must be a non-empty local path without null bytes');
+  }
+  if (/^(?:\\\\|\/\/)/.test(filePath)) {
+    throw new Error('Add-on filePath must be a local filesystem path (UNC/network/device paths are forbidden)');
+  }
+  const normalized = filePath.replace(/\\/g, '/');
+  if (normalized.split('/').includes('..')) {
+    throw new Error('Add-on filePath must not contain parent-directory traversal ("..")');
+  }
+  if (!temporary && !/\.xpi$/i.test(normalized)) {
+    throw new Error('Permanent add-on installation requires a .xpi package path');
+  }
+  if (allowedAddonDirs.length > 0) {
+    const canon = normalized.toLowerCase();
+    const ok = allowedAddonDirs.some((root) => {
+      const base = String(root).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      return canon === base || canon.startsWith(`${base}/`);
+    });
+    if (!ok) {
+      throw new Error('Add-on filePath is outside operator-configured allowedAddonDirs');
+    }
+  }
+}
+
+function parseDomainAndPath(params) {
+  let domain = typeof params.domain === 'string' ? params.domain : '';
+  let pathName = typeof params.path === 'string' && params.path ? params.path : '/';
+  if ((!domain || !params.path) && typeof params.url === 'string' && params.url) {
+    try {
+      const u = new URL(params.url);
+      if (!domain) domain = u.hostname;
+      if (!params.path) pathName = u.pathname || '/';
+    } catch {
+      // Fall through to validation
+    }
+  }
+  return { domain, pathName };
+}
+
 export class FloorpNativeRuntime {
   #policy;
   #har;
   #agentRunner;
   #nextTabId = 1;
+  #nextWindowId = 1;
   #nextContainerIdx = 1;
-  #tabs = new Map(); // tabId -> { tabId, url, html, cookieStoreId, active, discarded, lastActivityMs, refs, lastSnapshot }
-  #containers = new Map(); // cookieStoreId -> { cookieStoreId, name, color, icon }
-  #cookies = new Map(); // `${storeId}|${domain}|${path}|${name}` -> cookie
-  #prefs = new Map(); // name -> { type, value }
-  #prefSnapshots = new Map(); // snapshotId -> Map copy
-  #addons = new Map(); // addonId -> { id, name, version, enabled, temporary, sourcePath }
+  #nextPrefSnapId = 1;
+  #tabs = new Map();
+  #containers = new Map();
+  #cookies = new Map();
+  #prefs = new Map(); // name -> { type, value, hasUserValue, isLocked }
+  #prefSnapshots = new Map();
+  #addons = new Map();
   #humanHandoffLog = [];
   #maxActiveTabs;
 
   constructor(options = {}) {
     this.#policy = options.policy ?? createCapabilityPolicy(ALL_CAPABILITIES);
     this.#har = new BoundedHarRingBuffer(options.harOptions);
-    this.#maxActiveTabs = Math.max(2, Number(options.maxActiveTabs ?? 16));
+    this.#maxActiveTabs = clampFiniteInt(options.maxActiveTabs, 16, 2, 256, 'maxActiveTabs');
     this.#agentRunner = new EmbeddedAgentRunner(
       (method, params) => this.invoke(method, params),
-      { maxHistory: options.maxAgentHistory ?? 100 },
+      { maxHistory: options.maxAgentHistory ?? 100, planner: options.planner },
     );
 
-    // Seed native Firefox default containers, prefs, built-in system add-on, and 1 sample tab
     this.#containers.set('firefox-default', { cookieStoreId: 'firefox-default', name: 'Default', color: 'toolbar', icon: 'circle' });
     this.#containers.set('firefox-container-1', { cookieStoreId: 'firefox-container-1', name: 'Agent Sandbox', color: 'blue', icon: 'briefcase' });
     this.#containers.set('firefox-container-2', { cookieStoreId: 'firefox-container-2', name: 'Work Ops', color: 'green', icon: 'fingerprint' });
 
-    this.#prefs.set('extensions.experiments.enabled', { type: 'bool', value: true });
-    this.#prefs.set('privacy.userContext.enabled', { type: 'bool', value: true });
-    this.#prefs.set('browser.tabs.unloadOnLowMemory', { type: 'bool', value: true });
-    this.#prefs.set('network.http.max-persistent-connections-per-server', { type: 'int', value: 6 });
-    this.#prefs.set('floorp.agent.tokenMode', { type: 'string', value: 'read' });
+    this.#prefs.set('extensions.experiments.enabled', { type: 'bool', value: true, hasUserValue: true, isLocked: false });
+    this.#prefs.set('privacy.userContext.enabled', { type: 'bool', value: true, hasUserValue: false, isLocked: false });
+    this.#prefs.set('browser.tabs.unloadOnLowMemory', { type: 'bool', value: true, hasUserValue: false, isLocked: false });
+    this.#prefs.set('network.http.max-persistent-connections-per-server', { type: 'int', value: 6, hasUserValue: false, isLocked: false });
+    this.#prefs.set('floorp.agent.tokenMode', { type: 'string', value: 'read', hasUserValue: true, isLocked: false });
 
     this.#addons.set('agent-native@floorp.local', {
       id: 'agent-native@floorp.local',
-      name: 'Floorp Agent-Native Control Layer',
-      version: '0.1.0',
+      name: 'Gecko Agent-Native Control Layer',
+      version: PROTOCOL_VERSION,
       enabled: true,
       temporary: false,
       sourcePath: 'addon/',
@@ -104,6 +145,10 @@ export class FloorpNativeRuntime {
         cookieStoreId: 'firefox-container-1',
         active: false,
       });
+      // Seed initial @eN snapshot once at startup so read-only dashboard inspection displays live refs
+      const initialSnap = buildAriaSnapshot(tab.html, { url: tab.url, snapshotVersion: tab.refs.reset() });
+      for (const node of initialSnap.nodes) tab.refs.bind(node.ref, node);
+      tab.lastSnapshot = initialSnap;
       this.#cookies.set('firefox-container-1|ops.example.test|/|session_scope', {
         name: 'session_scope',
         value: 'container-isolated-001',
@@ -142,18 +187,20 @@ export class FloorpNativeRuntime {
     }
   }
 
-  #createTabInternal({ url = 'about:blank', html = '', cookieStoreId = 'firefox-default', active = false }) {
+  #createTabInternal({ url = 'about:blank', html = '', cookieStoreId = 'firefox-default', active = false, windowId = 1 }) {
     if (!this.#containers.has(cookieStoreId)) {
       throw new Error(`Unknown container cookieStoreId: ${cookieStoreId}`);
     }
     const tabId = this.#nextTabId++;
     const tab = {
       tabId,
+      windowId,
       url: String(url),
       html: String(html || `<html><head><title>${url}</title></head><body><main><h1>${url}</h1></main></body></html>`),
       cookieStoreId,
       active: Boolean(active),
       discarded: false,
+      scrollY: 0,
       lastActivityMs: Date.now(),
       refs: new EphemeralRefRegistry(),
       lastSnapshot: null,
@@ -161,6 +208,13 @@ export class FloorpNativeRuntime {
     this.#tabs.set(tabId, tab);
     this.#enforceTabMemoryBudget(tabId);
     return tab;
+  }
+
+  #discardTabInternal(tab) {
+    tab.discarded = true;
+    tab.lastSnapshot = null;
+    tab.html = ''; // Release retained HTML string on discard (zero unbounded discarded-tab leak)
+    tab.refs.reset();
   }
 
   #enforceTabMemoryBudget(protectedTabId = null) {
@@ -171,15 +225,18 @@ export class FloorpNativeRuntime {
     for (let i = 0; i < excess; i++) {
       const victim = activeLoaded[i];
       if (!victim) break;
-      victim.discarded = true;
-      victim.lastSnapshot = null;
-      victim.refs.reset();
+      this.#discardTabInternal(victim);
     }
   }
 
   #getTab(tabId) {
     const tab = this.#tabs.get(Number(tabId));
     if (!tab) throw new Error(`Tab ${tabId} not found`);
+    if (!this.#policy.isContainerAllowed(tab.cookieStoreId)) {
+      const err = new Error(`Tab ${tab.tabId} belongs to container "${tab.cookieStoreId}" outside session scope`);
+      err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+      throw err;
+    }
     return tab;
   }
 
@@ -206,12 +263,14 @@ export class FloorpNativeRuntime {
   }
 
   async invoke(method, params = {}) {
+    const allowedContainers = this.#policy.getAllowedContainerIds();
+
     switch (method) {
       case METHODS.HEALTH:
         return {
           ok: true,
           protocolVersion: PROTOCOL_VERSION,
-          engine: 'gecko-native-contract',
+          engine: 'gecko-native-simulator',
           devToolsAttached: false,
           cdpAttached: false,
           activeTabs: this.#tabs.size,
@@ -224,6 +283,7 @@ export class FloorpNativeRuntime {
         let cachedSnapshots = 0;
         let discardedTabs = 0;
         for (const t of this.#tabs.values()) {
+          if (!this.#policy.isContainerAllowed(t.cookieStoreId)) continue;
           activeRefCount += t.refs.size;
           if (t.lastSnapshot) cachedSnapshots++;
           if (t.discarded) discardedTabs++;
@@ -243,14 +303,13 @@ export class FloorpNativeRuntime {
       }
 
       case METHODS.MEMORY_GC_TABS: {
-        const idleMs = Number(params.idleMs ?? 60_000);
+        const idleMs = clampFiniteInt(params.idleMs, 60_000, 0, 86_400_000, 'idleMs');
         const now = Date.now();
         const discarded = [];
         for (const t of this.#tabs.values()) {
+          if (!this.#policy.isContainerAllowed(t.cookieStoreId)) continue;
           if (!t.discarded && !t.active && (now - t.lastActivityMs >= idleMs)) {
-            t.discarded = true;
-            t.lastSnapshot = null;
-            t.refs.reset();
+            this.#discardTabInternal(t);
             discarded.push(t.tabId);
           }
         }
@@ -258,24 +317,34 @@ export class FloorpNativeRuntime {
       }
 
       case METHODS.TABS_LIST:
-        return [...this.#tabs.values()].map(t => ({
-          tabId: t.tabId,
-          url: t.url,
-          cookieStoreId: t.cookieStoreId,
-          active: t.active,
-          discarded: t.discarded,
-          snapshotEpoch: t.refs.epoch,
-        }));
+        return [...this.#tabs.values()]
+          .filter(t => this.#policy.isContainerAllowed(t.cookieStoreId))
+          .map(t => ({
+            tabId: t.tabId,
+            windowId: t.windowId,
+            url: t.url,
+            cookieStoreId: t.cookieStoreId,
+            active: t.active,
+            discarded: t.discarded,
+            snapshotEpoch: t.refs.epoch,
+          }));
 
       case METHODS.TABS_OPEN: {
+        const storeId = params.cookieStoreId ?? 'firefox-default';
+        if (!this.#policy.isContainerAllowed(storeId)) {
+          const err = new Error(`Container "${storeId}" is outside session scope`);
+          err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+          throw err;
+        }
         const tab = this.#createTabInternal({
           url: params.url ?? 'about:blank',
           html: params.html ?? '',
-          cookieStoreId: params.cookieStoreId ?? 'firefox-default',
-          active: Boolean(params.active ?? false), // Background focus-free by default!
+          cookieStoreId: storeId,
+          active: Boolean(params.active ?? false),
         });
         return {
           tabId: tab.tabId,
+          windowId: tab.windowId,
           url: tab.url,
           cookieStoreId: tab.cookieStoreId,
           active: tab.active,
@@ -283,13 +352,31 @@ export class FloorpNativeRuntime {
         };
       }
 
+      case METHODS.TABS_OPEN_BG_WINDOW: {
+        const storeId = params.cookieStoreId ?? 'firefox-default';
+        if (!this.#policy.isContainerAllowed(storeId)) {
+          const err = new Error(`Container "${storeId}" is outside session scope`);
+          err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+          throw err;
+        }
+        const windowId = ++this.#nextWindowId;
+        const tab = this.#createTabInternal({
+          url: params.url ?? 'about:blank',
+          html: params.html ?? '',
+          cookieStoreId: storeId,
+          active: false,
+          windowId,
+        });
+        return { windowId, tabId: tab.tabId, minimized: true, focused: false, cookieStoreId: tab.cookieStoreId };
+      }
+
       case METHODS.TABS_CLOSE: {
         const tab = this.#getTab(params.tabId);
-        // Zero-leak teardown: immediately clear WeakMap refs, cached snapshot, and tab HAR optional
         tab.refs.reset();
         tab.lastSnapshot = null;
+        tab.html = '';
         this.#tabs.delete(tab.tabId);
-        if (params.clearHar) this.#har.clear({ tabId: tab.tabId });
+        if (params.clearHar) this.#har.clear({ tabId: tab.tabId, allowedContainerIds: allowedContainers });
         return { closed: true, tabId: tab.tabId };
       }
 
@@ -299,8 +386,8 @@ export class FloorpNativeRuntime {
         if (params.html !== undefined) tab.html = String(params.html);
         tab.discarded = false;
         tab.lastActivityMs = Date.now();
-        // Zero-leak navigation invariant: invalidate all previous DOM refs!
         tab.refs.reset();
+        tab.lastSnapshot = null; // Clear previous page snapshot on navigation!
         if (params.recordHar !== false) {
           this.#har.record({
             tabId: tab.tabId,
@@ -366,6 +453,21 @@ export class FloorpNativeRuntime {
         return { tabId: tab.tabId, ...snap };
       }
 
+      case METHODS.PAGE_PEEK_SNAPSHOT: {
+        // Non-mutating read for workbench/diagnostics: NEVER resets active @eN ref epoch!
+        const tab = this.#getTab(params.tabId);
+        if (tab.lastSnapshot) {
+          return { tabId: tab.tabId, ...tab.lastSnapshot };
+        }
+        const snap = buildAriaSnapshot(tab.html, {
+          url: tab.url,
+          maxNodes: params.maxNodes,
+          includeHidden: params.includeHidden,
+          snapshotVersion: tab.refs.epoch,
+        });
+        return { tabId: tab.tabId, ...snap };
+      }
+
       case METHODS.PAGE_DIFF: {
         const tab = this.#getTab(params.tabId);
         tab.discarded = false;
@@ -384,12 +486,33 @@ export class FloorpNativeRuntime {
         }
         tab.lastSnapshot = next;
         const diff = diffAriaSnapshots(prev, next);
-        return { tabId: tab.tabId, humanGate: next.humanGate, ...diff };
+        return { tabId: tab.tabId, ...diff };
+      }
+
+      case METHODS.PAGE_RAW_HTML: {
+        const tab = this.#getTab(params.tabId);
+        tab.lastActivityMs = Date.now();
+        const cap = clampFiniteInt(params.maxChars, MAX_RAW_HTML_BYTES, 1024, MAX_RAW_HTML_BYTES, 'maxChars');
+        const truncated = tab.html.length > cap;
+        return {
+          mode: 'rawHtml',
+          tabId: tab.tabId,
+          url: tab.url,
+          originalChars: tab.html.length,
+          truncated,
+          html: truncated ? tab.html.slice(0, cap) : tab.html,
+        };
       }
 
       case METHODS.PAGE_ACT: {
         const tab = this.#getTab(params.tabId);
         tab.lastActivityMs = Date.now();
+        const action = String(params.action ?? 'click');
+        if (action === 'scroll') {
+          const delta = clampFiniteInt(params.deltaY, 480, -20_000, 20_000, 'deltaY');
+          tab.scrollY = Math.max(0, tab.scrollY + delta);
+          return { ok: true, tabId: tab.tabId, action: 'scroll', scrollY: tab.scrollY };
+        }
         const resolved = tab.refs.resolve(params.ref, params.expectedVersion);
         if (!resolved.ok) {
           const err = new Error(resolved.reason);
@@ -409,10 +532,23 @@ export class FloorpNativeRuntime {
           err.rpcData = { ref: node.ref, disabled: node.disabled, hidden: node.hidden };
           throw err;
         }
-        const action = String(params.action ?? 'click');
         if (action === 'fill') {
+          if (node.redacted || node.inputType === 'password') {
+            return { ok: true, tabId: tab.tabId, ref: node.ref, action, redacted: true };
+          }
           node.value = String(params.value ?? '');
           return { ok: true, tabId: tab.tabId, ref: node.ref, action, value: node.value };
+        }
+        if (action === 'select') {
+          node.value = String(params.value ?? '');
+          return { ok: true, tabId: tab.tabId, ref: node.ref, action, value: node.value };
+        }
+        if (action === 'check' || action === 'uncheck') {
+          node.checked = action === 'check';
+          return { ok: true, tabId: tab.tabId, ref: node.ref, action, checked: node.checked };
+        }
+        if (action === 'pressKey') {
+          return { ok: true, tabId: tab.tabId, ref: node.ref, action, key: String(params.key ?? 'Enter') };
         }
         if (action === 'click') {
           return { ok: true, tabId: tab.tabId, ref: node.ref, action, label: node.label };
@@ -421,7 +557,7 @@ export class FloorpNativeRuntime {
       }
 
       case METHODS.CONTAINERS_LIST:
-        return [...this.#containers.values()];
+        return [...this.#containers.values()].filter(c => this.#policy.isContainerAllowed(c.cookieStoreId));
 
       case METHODS.CONTAINERS_CREATE: {
         const name = String(params.name ?? '').trim();
@@ -443,6 +579,11 @@ export class FloorpNativeRuntime {
       case METHODS.CONTAINERS_REMOVE: {
         const id = String(params.cookieStoreId ?? '');
         if (id === 'firefox-default') throw new Error('Cannot remove firefox-default container');
+        if (!this.#policy.isContainerAllowed(id)) {
+          const err = new Error(`Container "${id}" is outside session scope`);
+          err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+          throw err;
+        }
         const existed = this.#containers.delete(id);
         for (const [k, c] of this.#cookies.entries()) {
           if (c.cookieStoreId === id) this.#cookies.delete(k);
@@ -450,36 +591,76 @@ export class FloorpNativeRuntime {
         return { removed: existed, cookieStoreId: id };
       }
 
-      case METHODS.COOKIES_LIST: {
+      case METHODS.COOKIES_LIST:
+      case METHODS.COOKIES_EXPORT_JAR: {
         const domain = params.domain ? String(params.domain).toLowerCase() : null;
         const storeId = params.cookieStoreId ? String(params.cookieStoreId) : null;
         return [...this.#cookies.values()].filter(c =>
-          (storeId === null || c.cookieStoreId === storeId)
+          this.#policy.isContainerAllowed(c.cookieStoreId)
+          && (storeId === null || c.cookieStoreId === storeId)
           && (domain === null || c.domain.toLowerCase() === domain || c.domain.toLowerCase().endsWith(`.${domain}`)),
         );
       }
 
       case METHODS.COOKIES_SET: {
-        const storeId = String(params.cookieStoreId ?? 'firefox-default');
+        const storeId = String(params.cookieStoreId ?? params.storeId ?? 'firefox-default');
+        if (!this.#policy.isContainerAllowed(storeId)) {
+          const err = new Error(`Container "${storeId}" is outside session scope`);
+          err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+          throw err;
+        }
         if (!this.#containers.has(storeId)) throw new Error(`Unknown container: ${storeId}`);
+        const { domain, pathName } = parseDomainAndPath(params);
         const cookie = {
           name: String(params.name ?? ''),
           value: String(params.value ?? ''),
-          domain: String(params.domain ?? ''),
-          path: String(params.path ?? '/'),
+          domain,
+          path: pathName,
           httpOnly: Boolean(params.httpOnly ?? false),
           secure: Boolean(params.secure ?? true),
           cookieStoreId: storeId,
         };
-        if (!cookie.name || !cookie.domain) throw new Error('Cookie name and domain are required');
+        if (!cookie.name || !cookie.domain) throw new Error('Cookie name and domain (or url) are required');
         this.#cookies.set(this.#cookieKey(storeId, cookie.domain, cookie.path, cookie.name), cookie);
         return cookie;
       }
 
+      case METHODS.COOKIES_IMPORT_JAR: {
+        const items = Array.isArray(params.cookies) ? params.cookies : [];
+        let importedCount = 0;
+        for (const c of items) {
+          const storeId = String(params.cookieStoreId ?? c.cookieStoreId ?? c.storeId ?? 'firefox-default');
+          if (!this.#policy.isContainerAllowed(storeId)) {
+            const err = new Error(`Cookie destination container "${storeId}" is outside session scope`);
+            err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+            throw err;
+          }
+          if (!this.#containers.has(storeId)) throw new Error(`Unknown container: ${storeId}`);
+          const { domain, pathName } = parseDomainAndPath(c);
+          const cookie = {
+            name: String(c.name ?? ''),
+            value: String(c.value ?? ''),
+            domain,
+            path: pathName,
+            httpOnly: Boolean(c.httpOnly ?? false),
+            secure: Boolean(c.secure ?? true),
+            cookieStoreId: storeId,
+          };
+          if (!cookie.name || !cookie.domain) continue;
+          this.#cookies.set(this.#cookieKey(storeId, cookie.domain, cookie.path, cookie.name), cookie);
+          importedCount++;
+        }
+        return { importedCount };
+      }
+
       case METHODS.COOKIES_REMOVE: {
-        const storeId = String(params.cookieStoreId ?? 'firefox-default');
-        const domain = String(params.domain ?? '');
-        const pathName = String(params.path ?? '/');
+        const storeId = String(params.cookieStoreId ?? params.storeId ?? 'firefox-default');
+        if (!this.#policy.isContainerAllowed(storeId)) {
+          const err = new Error(`Container "${storeId}" is outside session scope`);
+          err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+          throw err;
+        }
+        const { domain, pathName } = parseDomainAndPath(params);
         const name = String(params.name ?? '');
         const removed = this.#cookies.delete(this.#cookieKey(storeId, domain, pathName, name));
         return { removed, name, domain, cookieStoreId: storeId };
@@ -488,32 +669,50 @@ export class FloorpNativeRuntime {
       case METHODS.PREFS_GET: {
         const name = String(params.name ?? '');
         const entry = this.#prefs.get(name);
-        return entry ? { name, exists: true, ...entry } : { name, exists: false, type: 'invalid', value: null };
+        return entry
+          ? { name, exists: true, ...entry }
+          : { name, exists: false, type: 'invalid', value: null, hasUserValue: false, isLocked: false };
+      }
+
+      case METHODS.PREFS_LIST: {
+        const prefix = String(params.prefix ?? '');
+        const limit = clampFiniteInt(params.limit, 200, 1, 2000, 'limit');
+        const items = [];
+        for (const [k, v] of this.#prefs.entries()) {
+          if (!prefix || k.startsWith(prefix)) {
+            items.push({ name: k, exists: true, ...v });
+            if (items.length >= limit) break;
+          }
+        }
+        return { count: items.length, prefs: items };
       }
 
       case METHODS.PREFS_SET: {
         const name = String(params.name ?? '');
         if (!name) throw new Error('Preference name is required');
-        const previous = this.#prefs.get(name) ?? { type: 'invalid', value: null };
+        const previous = this.#prefs.get(name) ?? { type: 'invalid', value: null, hasUserValue: false, isLocked: false };
+        if (previous.isLocked) throw new Error(`Preference "${name}" is locked by policy`);
         if (params.value === null) {
           this.#prefs.delete(name);
-          return { name, previous, current: { type: 'invalid', value: null } };
+          return { name, previous, current: { type: 'invalid', value: null, hasUserValue: false, isLocked: false } };
         }
         const type = typeof params.value === 'boolean' ? 'bool' : Number.isInteger(params.value) ? 'int' : 'string';
-        const current = { type, value: type === 'string' ? String(params.value) : params.value };
+        const current = { type, value: type === 'string' ? String(params.value) : params.value, hasUserValue: true, isLocked: false };
         this.#prefs.set(name, current);
         return { name, previous, current };
       }
 
       case METHODS.PREFS_SNAPSHOT: {
         const prefix = String(params.prefix ?? '');
-        const snapId = `pref-snap-${this.#prefSnapshots.size + 1}`;
+        const limit = clampFiniteInt(params.limit, 200, 1, 2000, 'limit');
+        const snapId = `pref-snap-${this.#nextPrefSnapId++}`;
         const items = [];
         const saved = new Map();
         for (const [k, v] of this.#prefs.entries()) {
           if (!prefix || k.startsWith(prefix)) {
-            items.push({ name: k, ...v });
+            items.push({ name: k, exists: true, ...v });
             saved.set(k, { ...v });
+            if (items.length >= limit) break;
           }
         }
         this.#prefSnapshots.set(snapId, saved);
@@ -527,16 +726,25 @@ export class FloorpNativeRuntime {
       case METHODS.PREFS_RESTORE: {
         const saved = this.#prefSnapshots.get(String(params.snapshotId ?? ''));
         if (!saved) throw new Error(`Unknown preference snapshot: ${params.snapshotId}`);
+        let restoredCount = 0;
+        const skippedLocked = [];
         for (const [k, v] of saved.entries()) {
+          const live = this.#prefs.get(k);
+          if (live?.isLocked || v.isLocked) {
+            skippedLocked.push(k);
+            continue;
+          }
           this.#prefs.set(k, { ...v });
+          restoredCount++;
         }
-        return { restored: true, snapshotId: params.snapshotId, count: saved.size };
+        return { restored: true, snapshotId: params.snapshotId, count: restoredCount, skippedLocked };
       }
 
       case METHODS.ADDONS_LIST:
         return [...this.#addons.values()];
 
       case METHODS.ADDONS_INSTALL: {
+        validateAddonPath(params.filePath, Boolean(params.temporary), this.#policy.getAllowedAddonDirs());
         const id = String(params.id ?? `local-${this.#addons.size + 1}@floorp.local`);
         const addon = {
           id,
@@ -544,15 +752,19 @@ export class FloorpNativeRuntime {
           version: String(params.version ?? '1.0.0'),
           enabled: true,
           temporary: Boolean(params.temporary ?? false),
-          sourcePath: String(params.filePath ?? ''),
+          sourcePath: String(params.filePath),
         };
         this.#addons.set(id, addon);
         return addon;
       }
 
       case METHODS.ADDONS_SET_ENABLED: {
-        const addon = this.#addons.get(String(params.addonId ?? ''));
-        if (!addon) throw new Error(`Add-on not found: ${params.addonId}`);
+        const id = String(params.addonId ?? '');
+        if (id === 'agent-native@floorp.local' && !params.enabled) {
+          throw new Error('Refusing to disable active agent-native control add-on via self-RPC');
+        }
+        const addon = this.#addons.get(id);
+        if (!addon) throw new Error(`Add-on not found: ${id}`);
         addon.enabled = Boolean(params.enabled);
         return addon;
       }
@@ -570,10 +782,10 @@ export class FloorpNativeRuntime {
         return this.#har.configure(params);
 
       case METHODS.HAR_EXPORT:
-        return this.#har.exportHar(params);
+        return this.#har.exportHar({ ...params, allowedContainerIds: allowedContainers });
 
       case METHODS.HAR_CLEAR:
-        return this.#har.clear(params);
+        return this.#har.clear({ ...params, allowedContainerIds: allowedContainers });
 
       case METHODS.HAR_STATS:
         return this.#har.stats();

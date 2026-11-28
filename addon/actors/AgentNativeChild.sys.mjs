@@ -1,33 +1,75 @@
+/* global JSWindowActorChild, Cu */
 /**
  * Gecko JSWindowActorChild running directly inside each tab's content process.
- * Zero DevTools / Zero CDP. Strict zero-memory-leak invariants:
- *  - WeakMap + bounded Map cleared automatically on `pagehide` and `didDestroy`
- *  - AbortController cleans up any transient listeners
- *  - Produces compact Readability Markdown or @eN interactive ARIA trees
- *  - Fails loudly on hidden, disabled, or modal-obscured targets
+ * Zero DevTools / Zero CDP. Hardened against real-Gecko Fission/Xray & memory pitfalls:
+ *  - WeakRef-backed ref map cleared on `pagehide` and `didDestroy` (never pins detached nodes)
+ *  - Cu.cloneInto() on all content-window event & scroll init dicts (Xray safe)
+ *  - TreeWalker with NodeFilter.FILTER_REJECT (2) to prune script/style/svg/nav/footer subtrees
+ *  - Hard visited-node and output-char budgets (NO full-document outerHTML or querySelectorAll('*'))
+ *  - Safe handling of null doc.body and SVGAnimatedString hrefs
+ *  - Redacts <input type="password"> values from snapshots and fill responses
  *  - Detects human verification gates and signals handoff (NEVER attempts bypass)
  */
 
-const MAX_NODES = 200;
-const INTERACTIVE_SELECTOR = [
-  'a[href]', 'button', 'input', 'select', 'textarea', 'summary',
-  '[role="button"]', '[role="link"]', '[role="textbox"]', '[role="searchbox"]',
-  '[role="checkbox"]', '[role="radio"]', '[role="switch"]', '[role="combobox"]',
-  '[role="tab"]', '[role="menuitem"]', '[tabindex="0"]', '[contenteditable="true"]',
-].join(',');
+const MAX_NODES_CAP = 500;
+const MAX_VISITED_DOM_NODES = 6000;
+const MAX_SHADOW_DEPTH = 6;
+const MAX_RAW_HTML_CHARS = 128 * 1024;
+const SKIP_READ_TAGS = new Set(['script', 'style', 'noscript', 'svg', 'nav', 'footer', 'template', 'iframe']);
+const INTERACTIVE_TAGS = new Set(['a', 'button', 'input', 'select', 'textarea', 'summary']);
+const INTERACTIVE_ROLES = new Set([
+  'button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'switch',
+  'combobox', 'listbox', 'option', 'tab', 'menuitem', 'slider', 'spinbutton',
+]);
 
-const HUMAN_GATE_RE = /verify\s+you\s+are\s+human|just\s+a\s+moment|checking\s+your\s+browser|cf-turnstile|g-recaptcha|h-captcha|two-factor\s+authentication/i;
+const CHALLENGE_WIDGET_RE = /cf-turnstile|g-recaptcha|h-captcha|challenges\.cloudflare\.com/i;
+const CHALLENGE_TITLE_RE = /just\s+a\s+moment|attention\s+required|verify\s+you\s+are\s+human|security\s+check/i;
+
+function clampInt(val, fallback, min, max) {
+  if (val === undefined || val === null || val === '' || typeof val === 'boolean') return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+function safeHref(el) {
+  if (typeof el.href === 'string') return el.href;
+  if (el.href && typeof el.href.baseVal === 'string') return el.href.baseVal;
+  return el.getAttribute?.('href') ?? '';
+}
+
+function inferRole(el, tag) {
+  const explicit = el.getAttribute?.('role');
+  if (explicit) return explicit.toLowerCase();
+  if (tag === 'a') return 'link';
+  if (tag === 'button' || tag === 'summary') return 'button';
+  if (tag === 'select') return 'combobox';
+  if (tag === 'textarea') return 'textbox';
+  if (tag === 'input') {
+    const type = String(el.type ?? 'text').toLowerCase();
+    if (type === 'checkbox') return 'checkbox';
+    if (type === 'radio') return 'radio';
+    if (type === 'submit' || type === 'button' || type === 'reset') return 'button';
+    if (type === 'search') return 'searchbox';
+    if (type === 'range') return 'slider';
+    return 'textbox';
+  }
+  return tag;
+}
+
+function estimateTokensCompact(text) {
+  if (!text) return 0;
+  return Math.max(1, Math.ceil(String(text).length / 4));
+}
 
 export class AgentNativeChild extends JSWindowActorChild {
   #epoch = 0;
-  #refToElem = new Map();
-  #elemToRef = new WeakMap();
+  #refToWeak = new Map(); // ref -> WeakRef<Element>
   #abort = new AbortController();
 
   #clearRefs() {
     this.#epoch++;
-    this.#refToElem.clear();
-    this.#elemToRef = new WeakMap();
+    this.#refToWeak.clear();
   }
 
   handleEvent(event) {
@@ -47,6 +89,8 @@ export class AgentNativeChild extends JSWindowActorChild {
         return this.#extractReadable(message.data ?? {});
       case 'AgentNative:Snapshot':
         return this.#extractAriaSnapshot(message.data ?? {});
+      case 'AgentNative:RawHtml':
+        return this.#extractBoundedRawHtml(message.data ?? {});
       case 'AgentNative:Act':
         return this.#performAction(message.data ?? {});
       case 'AgentNative:ClearRefs':
@@ -58,9 +102,13 @@ export class AgentNativeChild extends JSWindowActorChild {
   }
 
   #detectHumanGate(doc) {
-    const bodyText = (doc.body?.innerText ?? '').slice(0, 4000);
-    const hasChallengeFrame = Boolean(doc.querySelector('iframe[src*="turnstile"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"]'));
-    if (hasChallengeFrame || HUMAN_GATE_RE.test(bodyText)) {
+    const title = (doc.title ?? '').trim();
+    const hasChallengeFrame = Boolean(doc.querySelector?.('iframe[src*="turnstile"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .cf-turnstile, .g-recaptcha, .h-captcha'));
+    const headingsText = Array.from(doc.querySelectorAll?.('h1, h2') ?? [])
+      .slice(0, 6)
+      .map(h => h.textContent ?? '')
+      .join(' ');
+    if (hasChallengeFrame || CHALLENGE_TITLE_RE.test(title) || CHALLENGE_WIDGET_RE.test(headingsText) || /verify\s+you\s+are\s+human|two-factor\s+authentication/i.test(headingsText)) {
       return {
         detected: true,
         reason: 'Human verification or interactive authentication gate detected; call tabs.handoffHuman.',
@@ -69,59 +117,170 @@ export class AgentNativeChild extends JSWindowActorChild {
     return { detected: false, reason: null };
   }
 
+  /**
+   * Incremental bounded HTML serializer so giant documents never materialize
+   * a 50 MiB outerHTML string in RAM before slicing to 128 KiB.
+   */
+  #extractBoundedRawHtml(options) {
+    const doc = this.document;
+    const cap = clampInt(options.maxChars, MAX_RAW_HTML_CHARS, 1024, MAX_RAW_HTML_CHARS);
+    const root = doc.documentElement;
+    if (!root) {
+      return { mode: 'rawHtml', url: doc.location?.href ?? '', truncated: false, html: '' };
+    }
+    const chunks = [];
+    let used = 0;
+    let truncated = false;
+    let visited = 0;
+
+    const push = (str) => {
+      if (truncated || !str) return;
+      if (used + str.length > cap) {
+        chunks.push(str.slice(0, Math.max(0, cap - used)));
+        used = cap;
+        truncated = true;
+        return;
+      }
+      chunks.push(str);
+      used += str.length;
+    };
+
+    const serialize = (node) => {
+      if (truncated || ++visited > MAX_VISITED_DOM_NODES) {
+        truncated = true;
+        return;
+      }
+      if (node.nodeType === 3) {
+        push(node.nodeValue ?? '');
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const tag = node.tagName.toLowerCase();
+      let open = `<${tag}`;
+      for (const attr of node.attributes ?? []) {
+        if (tag === 'input' && String(node.type).toLowerCase() === 'password' && attr.name.toLowerCase() === 'value') {
+          continue;
+        }
+        open += ` ${attr.name}="${String(attr.value).replace(/"/g, '&quot;')}"`;
+      }
+      open += '>';
+      push(open);
+      for (let child = node.firstChild; child && !truncated; child = child.nextSibling) {
+        serialize(child);
+      }
+      push(`</${tag}>`);
+    };
+
+    serialize(root);
+    return {
+      mode: 'rawHtml',
+      url: doc.location?.href ?? '',
+      truncated,
+      html: chunks.join(''),
+    };
+  }
+
   #extractReadable(options) {
     const doc = this.document;
-    const maxChars = Math.min(Number(options.maxChars ?? 16000), 64000);
-    const root = doc.querySelector('main, article') ?? doc.body;
+    const maxChars = clampInt(options.maxChars, 16_000, 64, 64_000);
+    const root = doc.querySelector?.('main, article') ?? doc.body ?? doc.documentElement;
     const title = (doc.title ?? '').trim();
     const url = doc.location?.href ?? '';
     const humanGate = this.#detectHumanGate(doc);
 
+    if (!root) {
+      return { mode: 'read', title, url, humanGate, markdown: '', linkCount: 0, truncated: false, savings: null };
+    }
+
     const blocks = [];
-    if (title) blocks.push(`# ${title}`);
-    if (url) blocks.push(`URL: ${url}`);
-    if (humanGate.detected) blocks.push('! Human verification gate detected — hand off tab to visible window.');
-    blocks.push('');
+    let charBudgetUsed = 0;
+    let truncated = false;
+    const pushBlock = (line) => {
+      if (truncated || !line) return;
+      if (charBudgetUsed + line.length + 1 > maxChars) {
+        const room = Math.max(0, maxChars - charBudgetUsed - 16);
+        if (room > 0) blocks.push(`${line.slice(0, room).trimEnd()}\n...[truncated]`);
+        truncated = true;
+        return;
+      }
+      blocks.push(line);
+      charBudgetUsed += line.length + 1;
+    };
+
+    if (title) pushBlock(`# ${title}`);
+    if (url) pushBlock(`URL: ${url}`);
+    if (humanGate.detected) pushBlock('! Human verification gate detected — hand off tab to visible window.');
+    pushBlock('');
 
     const links = [];
     const seenHref = new Map();
-    const walker = doc.createTreeWalker(root, 5 /* SHOW_ELEMENT | SHOW_TEXT */);
+    const filter = {
+      acceptNode(n) {
+        const tag = n.tagName?.toLowerCase() ?? '';
+        if (SKIP_READ_TAGS.has(tag)) return 2; // NodeFilter.FILTER_REJECT (prunes entire subtree!)
+        return 1; // NodeFilter.FILTER_ACCEPT
+      },
+    };
+    const walker = doc.createTreeWalker(root, 1 /* SHOW_ELEMENT */, filter);
+    let visited = 0;
     let node;
-    while ((node = walker.nextNode())) {
-      if (node.nodeType === 1) {
-        const tag = node.tagName.toLowerCase();
-        if (['script', 'style', 'noscript', 'svg', 'nav', 'footer'].includes(tag)) continue;
-        if (/^h[1-6]$/.test(tag)) {
-          const txt = node.textContent.replace(/\s+/g, ' ').trim();
-          if (txt) blocks.push(`${'#'.repeat(Number(tag[1]))} ${txt}`);
-        } else if (tag === 'a' && node.href && !node.href.startsWith('javascript:')) {
-          if (!seenHref.has(node.href) && links.length < 40) {
-            const idx = links.length + 1;
-            seenHref.set(node.href, idx);
-            links.push(`[${idx}] ${node.href}`);
-          }
-        } else if (tag === 'p' || tag === 'li' || tag === 'pre') {
-          const txt = node.textContent.replace(/\s+/g, ' ').trim();
-          if (txt) blocks.push(tag === 'li' ? `- ${txt}` : tag === 'pre' ? `\`\`\`\n${txt}\n\`\`\`` : txt);
+    while (!truncated && visited++ < MAX_VISITED_DOM_NODES && (node = walker.nextNode())) {
+      const tag = node.tagName.toLowerCase();
+      if (/^h[1-6]$/.test(tag)) {
+        const txt = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (txt) pushBlock(`${'#'.repeat(Number(tag[1]))} ${txt}`);
+      } else if (tag === 'tr') {
+        const cells = Array.from(node.children ?? [])
+          .filter(c => c.tagName && /^(?:th|td)$/i.test(c.tagName))
+          .map(c => (c.textContent ?? '').replace(/\s+/g, ' ').trim());
+        if (cells.length > 0) pushBlock(`| ${cells.join(' | ')} |`);
+      } else if (tag === 'a') {
+        const href = safeHref(node);
+        if (href && !/^(?:javascript|data|vbscript):/i.test(href) && !seenHref.has(href) && links.length < 40) {
+          const idx = links.length + 1;
+          seenHref.set(href, idx);
+          links.push(`[${idx}] ${href}`);
         }
+      } else if (tag === 'p' || tag === 'li' || tag === 'pre') {
+        const txt = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (txt) pushBlock(tag === 'li' ? `- ${txt}` : tag === 'pre' ? `\`\`\`\n${txt}\n\`\`\`` : txt);
       }
     }
 
-    let markdown = blocks.join('\n').trim();
-    if (links.length > 0) markdown += `\n\n## Links\n${links.join('\n')}`;
-    let truncated = false;
-    if (markdown.length > maxChars) {
-      markdown = `${markdown.slice(0, maxChars - 36)}\n...[truncated at ${maxChars} chars]`;
-      truncated = true;
+    if (links.length > 0 && !truncated) {
+      pushBlock(`\n## Links\n${links.join('\n')}`);
     }
-    return { mode: 'read', title, url, humanGate, markdown, linkCount: links.length, truncated };
+
+    const markdown = blocks.join('\n').trim();
+    const rawApproxChars = Math.max(markdown.length, (root.textContent?.length ?? 0) * 3);
+    const compactTokens = estimateTokensCompact(markdown);
+    const rawTokens = estimateTokensCompact(' '.repeat(rawApproxChars));
+    return {
+      mode: 'read',
+      title,
+      url,
+      humanGate,
+      markdown,
+      linkCount: links.length,
+      truncated,
+      savings: {
+        estimator: 'live-dom-approx',
+        rawChars: rawApproxChars,
+        compactChars: markdown.length,
+        rawTokens,
+        compactTokens,
+        tokenDelta: compactTokens - rawTokens,
+        savedTokens: Math.max(0, rawTokens - compactTokens),
+        reductionPercent: rawTokens > 0 ? Number(((Math.max(0, rawTokens - compactTokens) / rawTokens) * 100).toFixed(2)) : 0,
+      },
+    };
   }
 
   #checkActionability(el) {
     const win = this.contentWindow;
     const style = win.getComputedStyle(el);
-    const hidden = style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0' || el.hidden;
-    const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+    const hidden = style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0' || Boolean(el.hidden);
+    const disabled = Boolean(el.disabled) || el.getAttribute?.('aria-disabled') === 'true';
     const rect = el.getBoundingClientRect();
     const zeroSized = rect.width === 0 || rect.height === 0;
     let obscuredBy = null;
@@ -131,7 +290,7 @@ export class AgentNativeChild extends JSWindowActorChild {
       if (cx >= 0 && cy >= 0 && cx <= win.innerWidth && cy <= win.innerHeight) {
         const topEl = this.document.elementFromPoint(cx, cy);
         if (topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el)) {
-          obscuredBy = topEl.getAttribute('aria-label') || topEl.id || topEl.tagName.toLowerCase();
+          obscuredBy = topEl.getAttribute?.('aria-label') || topEl.id || topEl.tagName.toLowerCase();
         }
       }
     }
@@ -143,39 +302,73 @@ export class AgentNativeChild extends JSWindowActorChild {
     };
   }
 
+  #isInteractiveElement(el) {
+    const tag = el.tagName?.toLowerCase() ?? '';
+    const role = inferRole(el, tag);
+    const ce = el.getAttribute?.('contenteditable');
+    const contentEditable = ce !== null && ce !== undefined && ce.toLowerCase() !== 'false';
+    if (tag === 'a' && !safeHref(el) && !el.getAttribute?.('role')) return false;
+    return INTERACTIVE_TAGS.has(tag)
+      || INTERACTIVE_ROLES.has(role)
+      || el.getAttribute?.('tabindex') === '0'
+      || contentEditable;
+  }
+
   #extractAriaSnapshot(options) {
     const doc = this.document;
     this.#clearRefs();
-    const maxNodes = Math.min(Number(options.maxNodes ?? MAX_NODES), 500);
+    const maxNodes = clampInt(options.maxNodes, 200, 1, MAX_NODES_CAP);
     const includeHidden = Boolean(options.includeHidden);
     const humanGate = this.#detectHumanGate(doc);
-
+    const root = doc.body ?? doc.documentElement;
     const nodes = [];
-    const elements = doc.querySelectorAll(INTERACTIVE_SELECTOR);
-    for (const el of elements) {
-      if (nodes.length >= maxNodes) break;
-      const state = this.#checkActionability(el);
-      if (state.hidden && !includeHidden) continue;
-      const ref = `@e${nodes.length + 1}`;
-      this.#refToElem.set(ref, el);
-      this.#elemToRef.set(el, ref);
+    let visited = 0;
+    let truncated = false;
 
-      const tag = el.tagName.toLowerCase();
-      const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'input' ? (el.type || 'textbox') : tag);
-      const label = (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.name || el.id || '')
-        .replace(/\s+/g, ' ').trim().slice(0, 120);
+    const walkRoot = (container, shadowDepth = 0) => {
+      if (!container || nodes.length >= maxNodes || shadowDepth > MAX_SHADOW_DEPTH) return;
+      const walker = doc.createTreeWalker(container, 1 /* SHOW_ELEMENT */);
+      let el;
+      while (nodes.length < maxNodes && (el = walker.nextNode())) {
+        if (++visited > MAX_VISITED_DOM_NODES) {
+          truncated = true;
+          return;
+        }
+        if (this.#isInteractiveElement(el)) {
+          const state = this.#checkActionability(el);
+          if (!state.hidden || includeHidden) {
+            const ref = `@e${nodes.length + 1}`;
+            this.#refToWeak.set(ref, new WeakRef(el));
+            const tag = el.tagName.toLowerCase();
+            const role = inferRole(el, tag);
+            const label = (el.getAttribute?.('aria-label') || el.innerText || el.placeholder || el.name || el.id || '')
+              .replace(/\s+/g, ' ').trim().slice(0, 120);
+            const inputType = tag === 'input' ? String(el.type ?? 'text').toLowerCase() : undefined;
+            const isPassword = inputType === 'password';
+            const href = tag === 'a' ? safeHref(el).slice(0, 200) : '';
 
-      nodes.push({
-        ref,
-        role,
-        tag,
-        label,
-        ...(el.value !== undefined && tag !== 'a' ? { value: String(el.value).slice(0, 120) } : {}),
-        ...(el.href ? { href: String(el.href).slice(0, 200) } : {}),
-        checked: Boolean(el.checked) || el.getAttribute('aria-checked') === 'true',
-        ...state,
-      });
-    }
+            nodes.push({
+              ref,
+              role,
+              tag,
+              label,
+              ...(el.name ? { name: String(el.name) } : {}),
+              ...(!isPassword && el.value !== undefined && tag !== 'a' ? { value: String(el.value).slice(0, 120) } : {}),
+              ...(isPassword ? { redacted: true } : {}),
+              ...(href ? { href } : {}),
+              ...(inputType ? { inputType } : {}),
+              checked: Boolean(el.checked) || el.getAttribute?.('aria-checked') === 'true',
+              ...state,
+            });
+          }
+        }
+        if (el.shadowRoot && shadowDepth < MAX_SHADOW_DEPTH && nodes.length < maxNodes) {
+          walkRoot(el.shadowRoot, shadowDepth + 1);
+        }
+      }
+    };
+
+    if (root) walkRoot(root, 0);
 
     const lines = [
       `# ${(doc.title ?? '').trim()}`,
@@ -187,29 +380,51 @@ export class AgentNativeChild extends JSWindowActorChild {
         if (n.hidden) flags.push('hidden');
         if (n.obscuredBy) flags.push(`obscured:${n.obscuredBy}`);
         if (n.checked) flags.push('checked');
-        if (n.value) flags.push(`val="${n.value}"`);
+        if (n.redacted) flags.push('password:redacted');
+        else if (n.value) flags.push(`val="${n.value}"`);
+        if (n.href) flags.push(`href="${n.href}"`);
         return `${n.ref} ${n.role} "${n.label}"${flags.length ? ` [${flags.join(', ')}]` : ''}`;
       }),
     ];
 
+    const text = lines.join('\n');
+    const compactTokens = estimateTokensCompact(text);
+    const rawApproxTokens = Math.max(compactTokens, visited * 6);
     return {
       mode: 'act',
       snapshotVersion: this.#epoch,
       title: (doc.title ?? '').trim(),
       url: doc.location?.href ?? '',
       humanGate,
+      truncated,
       nodes,
-      text: lines.join('\n'),
+      text,
+      savings: {
+        estimator: 'live-dom-approx',
+        rawChars: rawApproxTokens * 4,
+        compactChars: text.length,
+        rawTokens: rawApproxTokens,
+        compactTokens,
+        tokenDelta: compactTokens - rawApproxTokens,
+        savedTokens: Math.max(0, rawApproxTokens - compactTokens),
+        reductionPercent: rawApproxTokens > 0 ? Number(((Math.max(0, rawApproxTokens - compactTokens) / rawApproxTokens) * 100).toFixed(2)) : 0,
+      },
     };
   }
 
   #performAction(data) {
-    const { ref, action, value, expectedVersion } = data;
+    const { ref, action, value, key, deltaY, expectedVersion } = data;
+    if (action === 'scroll') {
+      const scrollOpts = Cu.cloneInto({ top: clampInt(deltaY, 480, -20_000, 20_000), behavior: 'instant' }, this.contentWindow);
+      this.contentWindow.scrollBy(scrollOpts);
+      return { ok: true, action: 'scroll', scrollY: this.contentWindow.scrollY };
+    }
     if (expectedVersion !== undefined && expectedVersion !== this.#epoch) {
       return { ok: false, code: 'STALE_REF', error: `Stale snapshot version ${expectedVersion}; re-snapshot first.` };
     }
-    const el = this.#refToElem.get(ref);
+    const el = this.#refToWeak.get(ref)?.deref();
     if (!el || !el.isConnected) {
+      this.#refToWeak.delete(ref);
       return { ok: false, code: 'STALE_REF', error: `Element ${ref} is detached or expired; re-snapshot first.` };
     }
     const state = this.#checkActionability(el);
@@ -223,6 +438,8 @@ export class AgentNativeChild extends JSWindowActorChild {
       };
     }
 
+    const isPassword = el.tagName?.toLowerCase() === 'input' && String(el.type ?? '').toLowerCase() === 'password';
+
     if (action === 'click') {
       el.focus();
       el.click();
@@ -231,14 +448,34 @@ export class AgentNativeChild extends JSWindowActorChild {
     if (action === 'fill') {
       el.focus();
       el.value = String(value ?? '');
-      el.dispatchEvent(new this.contentWindow.Event('input', { bubbles: true }));
-      el.dispatchEvent(new this.contentWindow.Event('change', { bubbles: true }));
-      return { ok: true, ref, action, value: el.value };
+      const evInit = Cu.cloneInto({ bubbles: true }, this.contentWindow);
+      el.dispatchEvent(new this.contentWindow.Event('input', evInit));
+      el.dispatchEvent(new this.contentWindow.Event('change', evInit));
+      return isPassword
+        ? { ok: true, ref, action, redacted: true }
+        : { ok: true, ref, action, value: el.value };
     }
     if (action === 'select') {
       el.value = String(value ?? '');
-      el.dispatchEvent(new this.contentWindow.Event('change', { bubbles: true }));
+      const evInit = Cu.cloneInto({ bubbles: true }, this.contentWindow);
+      el.dispatchEvent(new this.contentWindow.Event('change', evInit));
       return { ok: true, ref, action, value: el.value };
+    }
+    if (action === 'check' || action === 'uncheck') {
+      const desired = action === 'check';
+      if (Boolean(el.checked) !== desired) {
+        el.focus();
+        el.click();
+      }
+      return { ok: true, ref, action, checked: Boolean(el.checked) };
+    }
+    if (action === 'pressKey') {
+      const keyName = String(key ?? 'Enter');
+      el.focus();
+      const keyInit = Cu.cloneInto({ key: keyName, bubbles: true }, this.contentWindow);
+      el.dispatchEvent(new this.contentWindow.KeyboardEvent('keydown', keyInit));
+      el.dispatchEvent(new this.contentWindow.KeyboardEvent('keyup', keyInit));
+      return { ok: true, ref, action, key: keyName };
     }
     return { ok: false, code: 'INVALID_ACTION', error: `Unsupported action: ${String(action)}` };
   }

@@ -1,19 +1,26 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, and actors satisfy structural and safety invariants', () => {
+test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, and launchers satisfy structural and safety invariants', () => {
   const manifest = JSON.parse(readFileSync(path.join(ROOT, 'addon', 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifest_version, 2);
   assert.equal(manifest.browser_specific_settings.gecko.id, 'agent-native@floorp.local');
-  for (const perm of ['tabs', 'cookies', 'contextualIdentities', 'nativeMessaging', 'webRequest']) {
+  for (const perm of ['tabs', 'cookies', 'contextualIdentities', 'nativeMessaging', 'webRequest', 'webRequestBlocking', 'webNavigation']) {
     assert.ok(manifest.permissions.includes(perm), `missing permission ${perm}`);
   }
+  // Least-privilege manifest cleanup: unused management & storage perms must be absent
+  assert.equal(manifest.permissions.includes('management'), false, 'unused management permission must be omitted');
+  assert.equal(manifest.permissions.includes('storage'), false, 'unused storage permission must be omitted');
   assert.equal(manifest.experiment_apis.agentNative.schema, 'experiment/schema.json');
+
+  // Cross-platform launchers exist
+  assert.equal(existsSync(path.join(ROOT, 'bin', 'native-host.cmd')), true);
+  assert.equal(existsSync(path.join(ROOT, 'bin', 'native-host.sh')), true);
 
   const schema = JSON.parse(readFileSync(path.join(ROOT, 'addon', 'experiment', 'schema.json'), 'utf8'));
   const declaredFns = schema[0].functions.map(f => f.name);
@@ -21,19 +28,37 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, and actor
   for (const fn of declaredFns) {
     assert.match(apiSource, new RegExp(`\\b${fn}\\s*:`), `api.js missing schema function ${fn}`);
   }
-  assert.match(apiSource, /onShutdown\(\)/, 'api.js must clean up window actors onShutdown');
+  assert.match(apiSource, /resource:\/\/floorp-agent-native\//, 'api.js must register resource:// substitution for Fission child actors');
+  assert.match(apiSource, /onShutdown\(\)/, 'api.js must clean up window actors and resource substitution onShutdown');
   assert.match(apiSource, /unregisterWindowActor/, 'api.js must unregister window actors');
   assert.match(apiSource, /Services\.prefs/, 'api.js must expose native Services.prefs');
+  assert.match(apiSource, /prefHasUserValue/, 'api.js must expose prefHasUserValue for clean default restore');
+  assert.match(apiSource, /prefIsLocked/, 'api.js must check prefIsLocked');
   assert.match(apiSource, /AddonManager/, 'api.js must expose native AddonManager');
+  assert.match(apiSource, /validateAddonInstallPath/, 'api.js must validate addon install paths');
+  assert.match(apiSource, /allowedAddonDirs/, 'api.js must enforce allowlisted addon dirs');
+  assert.match(apiSource, /Refusing to disable active agent-native/, 'api.js must prevent self-lockout disable');
 
   const childActor = readFileSync(path.join(ROOT, 'addon', 'actors', 'AgentNativeChild.sys.mjs'), 'utf8');
-  assert.match(childActor, /new WeakMap\(\)/, 'child actor must use WeakMap for DOM refs');
+  assert.match(childActor, /new WeakRef\(/, 'child actor must store WeakRef DOM handles so detached nodes GC cleanly');
+  assert.match(childActor, /Cu\.cloneInto/, 'child actor must use Cu.cloneInto for Xray content event construction');
+  assert.match(childActor, /return 2;.*FILTER_REJECT/, 'TreeWalker filter must use FILTER_REJECT (2) to prune script/style subtrees');
+  assert.match(childActor, /baseVal/, 'child actor must handle SVGAnimatedString href.baseVal');
+  assert.match(childActor, /password:redacted/, 'child actor must redact password input values');
   assert.match(childActor, /pagehide/, 'child actor must clear refs on pagehide');
   assert.match(childActor, /didDestroy\(\)/, 'child actor must clean up on didDestroy');
   assert.match(childActor, /AbortController/, 'child actor must manage listener lifecycle via AbortController');
+  assert.match(childActor, /shadowRoot/, 'child actor must support bounded open shadow DOM traversal');
 
-  // Verify zero DevTools/CDP attachment and zero anti-bot/CAPTCHA solving hooks
   const bgSource = readFileSync(path.join(ROOT, 'addon', 'background.js'), 'utf8');
+  assert.match(bgSource, /onHeadersReceived\.addListener/, 'background.js must attach StreamFilter in onHeadersReceived for non-3xx textual bodies');
+  assert.match(bgSource, /filterResponseData/, 'background.js must stream response bodies via filterResponseData');
+  assert.match(bgSource, /filter\.disconnect\(\)/, 'background.js must disconnect StreamFilter once cap reached or evicted');
+  assert.match(bgSource, /webNavigation\.onCommitted/, 'background.js must clear cached tab snapshot on navigation commit');
+  assert.match(bgSource, /MAX_REPLY_BYTES/, 'background.js must guard serialized replies under Native Messaging 1 MiB limit');
+  assert.match(bgSource, /safePostReply/, 'background.js must bind replies to the originating port instance');
+  assert.match(bgSource, /computeLiveDiff/, 'background.js must support live page.diff');
+
   const combined = `${apiSource}\n${childActor}\n${bgSource}`;
   assert.doesNotMatch(combined, /remote-debugging-port|DevToolsClient|CDPClient|solveCaptcha|bypassTurnstile/i);
   assert.doesNotMatch(combined, /\beval\s*\(/);

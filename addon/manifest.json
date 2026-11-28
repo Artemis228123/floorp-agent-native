@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
-  "name": "Floorp Agent-Native Control Layer",
-  "version": "0.1.0",
-  "description": "Zero-DevTools, token-compact, leak-bounded native Gecko bridge and embedded agent sidebar for Floorp/Firefox.",
+  "name": "Gecko Agent-Native Control Layer",
+  "version": "1.2.0",
+  "description": "Zero-DevTools, token-compact, bounded-memory native Gecko bridge and embedded agent sidebar for Floorp & Firefox ESR.",
   "browser_specific_settings": {
     "gecko": {
       "id": "agent-native@floorp.local",
@@ -14,9 +14,7 @@
     "tabs",
     "cookies",
     "contextualIdentities",
-    "management",
     "nativeMessaging",
-    "storage",
     "webNavigation",
     "webRequest",
     "webRequestBlocking"

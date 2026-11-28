@@ -1,12 +1,12 @@
 /**
- * Reproducible zero-leak soak + token-compression benchmark.
+ * Reproducible offline simulator bounded-memory soak + token-compression benchmark.
  * Runs cleanly under: node --permission --allow-fs-read=. benchmark.mjs
  * Exercises 2,000 open -> read -> @eN snapshot -> diff -> navigate -> HAR -> close cycles
- * across isolated Firefox/Floorp containers and asserts:
- *  - Token reduction >= 85% vs raw HTML
+ * in the Node.js protocol simulator across isolated Firefox/Floorp containers and asserts:
+ *  - Heuristic token reduction >= 85% vs raw HTML
  *  - HAR ring buffer strictly <= maxTotalBytes ceiling
- *  - Zero leaked active WeakMap refs after tab teardown
- *  - Bounded heap delta across warm vs steady-state halves (zero unbounded memory drift)
+ *  - Zero leaked active WeakRef-backed refs after tab teardown
+ *  - Bounded heap delta across warm vs steady-state halves (no unbounded simulator drift)
  */
 
 import { performance } from 'node:perf_hooks';
@@ -41,6 +41,10 @@ let heapMid = 0;
 const t0 = performance.now();
 
 for (let i = 0; i < TOTAL_CYCLES; i++) {
+  if (i > 0 && i % 100 === 0) {
+    // Yield a macrotask turn so V8 flushes ECMAScript WeakRef KeepDuringJob lists as in real IPC I/O
+    await new Promise((resolve) => setImmediate(resolve));
+  }
   if (i === WARMUP_CYCLES) heapAfterWarmup = process.memoryUsage().heapUsed;
   if (i === Math.floor((TOTAL_CYCLES + WARMUP_CYCLES) / 2)) heapMid = process.memoryUsage().heapUsed;
 
@@ -90,6 +94,7 @@ const invariantsOk =
   && actTokenReductionPercent >= 85;
 
 const result = {
+  mode: 'offline-simulator-benchmark',
   cycles: TOTAL_CYCLES,
   elapsedMs,
   cyclesPerSec: Number((TOTAL_CYCLES / (elapsedMs / 1000)).toFixed(1)),

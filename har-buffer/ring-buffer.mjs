@@ -1,28 +1,42 @@
 /**
- * Zero-Leak Bounded HAR 1.2 Ring Buffer.
- * Guarantees hard O(1)-amortized memory ceilings:
- *  - maxEntries cap (default 500)
- *  - maxTotalBytes cap (default 8 MiB)
- *  - maxBodyBytesPerEntry cap (default 32 KiB)
- * Oldest entries are deterministically evicted BEFORE memory exceeds configured ceilings.
+ * Bounded HAR 1.2 Ring Buffer with O(1)-amortized eviction, UTF-8-safe streaming truncation,
+ * NaN-proof finite ceiling validation, container scoping, and byte-budget pagination
+ * (so exports stay cleanly under Firefox's 1 MiB Native Messaging reply cap).
  */
 
 import { scrubHeadersForAudit } from '../protocol/capabilities.mjs';
+import { clampFiniteInt, MAX_NATIVE_REPLY_BYTES } from '../protocol/schema.mjs';
 
 function byteLengthOf(value) {
   return Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value), 'utf8');
 }
 
-function truncateText(text, maxBytes) {
-  if (!text) return { text: '', truncated: false, originalBytes: 0 };
-  const buf = Buffer.from(String(text), 'utf8');
-  if (buf.length <= maxBytes) {
-    return { text: String(text), truncated: false, originalBytes: buf.length };
+/**
+ * Truncate string to at most `maxBytes` UTF-8 bytes WITHOUT allocating a full-body Buffer
+ * and WITHOUT splitting multi-byte UTF-8 code points (zero U+FFFD overflow).
+ */
+function truncateUtf8Safe(input, maxBytes) {
+  if (!input) return { text: '', truncated: false, originalBytes: 0 };
+  const str = String(input);
+  const originalBytes = Buffer.byteLength(str, 'utf8');
+  if (originalBytes <= maxBytes) {
+    return { text: str, truncated: false, originalBytes };
+  }
+  let used = 0;
+  let endIdx = 0;
+  for (let i = 0; i < str.length; ) {
+    const cp = str.codePointAt(i);
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (used + charBytes > maxBytes) break;
+    used += charBytes;
+    const step = cp > 0xffff ? 2 : 1;
+    i += step;
+    endIdx = i;
   }
   return {
-    text: buf.subarray(0, maxBytes).toString('utf8'),
+    text: str.slice(0, endIdx),
     truncated: true,
-    originalBytes: buf.length,
+    originalBytes,
   };
 }
 
@@ -31,23 +45,36 @@ export class BoundedHarRingBuffer {
   #maxTotalBytes;
   #maxBodyBytesPerEntry;
   #captureBodies;
-  #entries = []; // { entry, bytes, tabId, cookieStoreId }
+  #entries = []; // Head-indexed circular queue (compacted when head > 64 && head * 2 >= length)
+  #head = 0;
   #totalBytes = 0;
   #evictedCount = 0;
   #recordedCount = 0;
 
   constructor(options = {}) {
-    this.#maxEntries = Math.max(1, Number(options.maxEntries ?? 500));
-    this.#maxTotalBytes = Math.max(4096, Number(options.maxTotalBytes ?? 8 * 1024 * 1024));
-    this.#maxBodyBytesPerEntry = Math.max(256, Number(options.maxBodyBytesPerEntry ?? 32 * 1024));
+    this.#maxEntries = clampFiniteInt(options.maxEntries, 500, 1, 50_000, 'maxEntries');
+    this.#maxTotalBytes = clampFiniteInt(options.maxTotalBytes, 8 * 1024 * 1024, 4096, 128 * 1024 * 1024, 'maxTotalBytes');
+    this.#maxBodyBytesPerEntry = clampFiniteInt(options.maxBodyBytesPerEntry, 32 * 1024, 256, 2 * 1024 * 1024, 'maxBodyBytesPerEntry');
     this.#captureBodies = options.captureBodies ?? true;
   }
 
+  get #length() {
+    return this.#entries.length - this.#head;
+  }
+
   configure(options = {}) {
-    if (options.maxEntries !== undefined) this.#maxEntries = Math.max(1, Number(options.maxEntries));
-    if (options.maxTotalBytes !== undefined) this.#maxTotalBytes = Math.max(4096, Number(options.maxTotalBytes));
-    if (options.maxBodyBytesPerEntry !== undefined) this.#maxBodyBytesPerEntry = Math.max(256, Number(options.maxBodyBytesPerEntry));
-    if (options.captureBodies !== undefined) this.#captureBodies = Boolean(options.captureBodies);
+    if (options.maxEntries !== undefined) {
+      this.#maxEntries = clampFiniteInt(options.maxEntries, this.#maxEntries, 1, 50_000, 'maxEntries');
+    }
+    if (options.maxTotalBytes !== undefined) {
+      this.#maxTotalBytes = clampFiniteInt(options.maxTotalBytes, this.#maxTotalBytes, 4096, 128 * 1024 * 1024, 'maxTotalBytes');
+    }
+    if (options.maxBodyBytesPerEntry !== undefined) {
+      this.#maxBodyBytesPerEntry = clampFiniteInt(options.maxBodyBytesPerEntry, this.#maxBodyBytesPerEntry, 256, 2 * 1024 * 1024, 'maxBodyBytesPerEntry');
+    }
+    if (options.captureBodies !== undefined) {
+      this.#captureBodies = Boolean(options.captureBodies);
+    }
     this.#enforceLimits();
     return this.stats();
   }
@@ -57,10 +84,10 @@ export class BoundedHarRingBuffer {
     const durationMs = Number.isFinite(raw.time) ? Number(raw.time) : 0;
 
     const reqBody = this.#captureBodies
-      ? truncateText(raw.requestBody ?? '', this.#maxBodyBytesPerEntry)
+      ? truncateUtf8Safe(raw.requestBody ?? '', this.#maxBodyBytesPerEntry)
       : { text: '', truncated: Boolean(raw.requestBody), originalBytes: byteLengthOf(raw.requestBody ?? '') };
     const resBody = this.#captureBodies
-      ? truncateText(raw.responseBody ?? '', this.#maxBodyBytesPerEntry)
+      ? truncateUtf8Safe(raw.responseBody ?? '', this.#maxBodyBytesPerEntry)
       : { text: '', truncated: Boolean(raw.responseBody), originalBytes: byteLengthOf(raw.responseBody ?? '') };
 
     const entry = {
@@ -105,12 +132,10 @@ export class BoundedHarRingBuffer {
       timings: raw.timings ?? { send: 0, wait: durationMs, receive: 0 },
     };
 
-    const bytes = byteLengthOf(entry);
+    let finalEntry = entry;
+    let finalBytes = byteLengthOf(finalEntry);
     this.#recordedCount++;
 
-    // If a single entry alone exceeds maxTotalBytes, drop bodies to stay strictly under ceiling
-    let finalEntry = entry;
-    let finalBytes = bytes;
     if (finalBytes > this.#maxTotalBytes) {
       finalEntry = {
         ...entry,
@@ -133,80 +158,117 @@ export class BoundedHarRingBuffer {
 
   #enforceLimits() {
     while (
-      this.#entries.length > this.#maxEntries
-      || (this.#entries.length > 0 && this.#totalBytes > this.#maxTotalBytes)
+      this.#length > this.#maxEntries
+      || (this.#length > 0 && this.#totalBytes > this.#maxTotalBytes)
     ) {
-      const dropped = this.#entries.shift();
+      const dropped = this.#entries[this.#head];
+      this.#entries[this.#head] = undefined;
+      this.#head++;
       if (dropped) {
         this.#totalBytes = Math.max(0, this.#totalBytes - dropped.bytes);
         this.#evictedCount++;
       }
+    }
+    if (this.#head > 64 && this.#head * 2 >= this.#entries.length) {
+      this.#entries = this.#entries.slice(this.#head);
+      this.#head = 0;
     }
   }
 
   exportHar(filter = {}) {
     const tabId = filter.tabId ?? null;
     const cookieStoreId = filter.cookieStoreId ?? null;
+    const allowedContainerIds = filter.allowedContainerIds ? new Set(filter.allowedContainerIds) : null;
     const scrubSecrets = Boolean(filter.scrubSecrets);
+    const cursor = clampFiniteInt(filter.cursor, 0, 0, 1_000_000, 'cursor');
+    const maxBytes = clampFiniteInt(filter.maxBytes, MAX_NATIVE_REPLY_BYTES, 4096, 16 * 1024 * 1024, 'maxBytes');
 
-    const matched = this.#entries
-      .filter(item => (tabId === null || item.tabId === tabId) && (cookieStoreId === null || item.cookieStoreId === cookieStoreId))
-      .map(item => {
-        if (!scrubSecrets) return item.entry;
-        return {
-          ...item.entry,
-          request: {
-            ...item.entry.request,
-            cookies: [],
-            headers: scrubHeadersForAudit(item.entry.request.headers),
-          },
-          response: {
-            ...item.entry.response,
-            cookies: [],
-            headers: scrubHeadersForAudit(item.entry.response.headers),
-          },
-        };
-      });
+    const matching = [];
+    for (let i = this.#head; i < this.#entries.length; i++) {
+      const item = this.#entries[i];
+      if (!item) continue;
+      if (tabId !== null && item.tabId !== tabId) continue;
+      if (cookieStoreId !== null && item.cookieStoreId !== cookieStoreId) continue;
+      if (allowedContainerIds && !allowedContainerIds.has(item.cookieStoreId)) continue;
+      matching.push(item);
+    }
 
+    const pageEntries = [];
+    let pageBytes = 256; // HAR envelope overhead
+    let idx = cursor;
+    for (; idx < matching.length; idx++) {
+      const item = matching[idx];
+      const outEntry = !scrubSecrets
+        ? item.entry
+        : {
+            ...item.entry,
+            request: { ...item.entry.request, cookies: [], headers: scrubHeadersForAudit(item.entry.request.headers) },
+            response: { ...item.entry.response, cookies: [], headers: scrubHeadersForAudit(item.entry.response.headers) },
+          };
+      const entryBytes = byteLengthOf(outEntry) + 2;
+      if (pageEntries.length > 0 && pageBytes + entryBytes > maxBytes) {
+        break;
+      }
+      pageEntries.push(outEntry);
+      pageBytes += entryBytes;
+    }
+
+    const hasMore = idx < matching.length;
     return {
       log: {
         version: '1.2',
         creator: {
           name: 'floorp-agent-native',
-          version: '0.1.0',
+          version: '1.2.0',
         },
-        entries: matched,
+        entries: pageEntries,
+      },
+      pagination: {
+        cursor,
+        nextCursor: hasMore ? idx : null,
+        hasMore,
+        totalMatched: matching.length,
+        pageBytes,
+        maxBytes,
       },
     };
   }
 
   clear(filter = {}) {
-    if (filter.tabId === undefined && filter.cookieStoreId === undefined) {
-      const removed = this.#entries.length;
+    const allowedContainerIds = filter.allowedContainerIds ? new Set(filter.allowedContainerIds) : null;
+    if (filter.tabId === undefined && filter.cookieStoreId === undefined && !allowedContainerIds) {
+      const removed = this.#length;
       this.#entries = [];
+      this.#head = 0;
       this.#totalBytes = 0;
       return { removed };
     }
     const kept = [];
     let removed = 0;
     let bytes = 0;
-    for (const item of this.#entries) {
-      const drop = (filter.tabId !== undefined && item.tabId === filter.tabId)
-        || (filter.cookieStoreId !== undefined && item.cookieStoreId === filter.cookieStoreId);
-      if (drop) removed++;
-      else {
+    for (let i = this.#head; i < this.#entries.length; i++) {
+      const item = this.#entries[i];
+      if (!item) continue;
+      const inScope = !allowedContainerIds || allowedContainerIds.has(item.cookieStoreId);
+      const matchesExplicit =
+        (filter.tabId === undefined || item.tabId === filter.tabId)
+        && (filter.cookieStoreId === undefined || item.cookieStoreId === filter.cookieStoreId);
+      if (inScope && matchesExplicit) {
+        removed++;
+      } else {
         kept.push(item);
         bytes += item.bytes;
       }
     }
     this.#entries = kept;
+    this.#head = 0;
     this.#totalBytes = bytes;
     return { removed };
   }
 
   stats() {
     return {
-      currentEntries: this.#entries.length,
+      currentEntries: this.#length,
       maxEntries: this.#maxEntries,
       currentBytes: this.#totalBytes,
       maxTotalBytes: this.#maxTotalBytes,

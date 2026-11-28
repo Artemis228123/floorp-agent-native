@@ -1,6 +1,6 @@
 # Gecko Agent-Native (Floorp & Firefox ESR)
 
-Control Floorp and Firefox ESR directly from AI agents without DevTools or Chrome DevTools Protocol (CDP). It pairs a privileged Gecko Experiment add-on and per-tab `JSWindowActor` bridge with a token-compact page reader, a bounded HAR 1.2 ring buffer, an embedded agent sidebar, and a local Named Pipe / MCP host daemon.
+Control Firefox Unbranded ESR and Floorp directly from AI agents without DevTools or Chrome DevTools Protocol (CDP). It pairs a privileged Gecko Experiment add-on and per-tab `JSWindowActor` bridge with a token-compact page reader, a bounded-memory HAR 1.2 ring buffer, an embedded agent sidebar, and a local Named Pipe / Unix Socket / MCP host broker.
 
 ![Gecko Agent-Native desktop workbench](docs/images/desktop.png)
 
@@ -13,52 +13,108 @@ Control Floorp and Firefox ESR directly from AI agents without DevTools or Chrom
 
 ## Quickstart
 
-Requires Node.js v24 with zero npm packages to install.
+Requires Node.js v24 (for the unflagged `--permission` benchmark; core CLI and MCP commands also work on Node 22+) with zero npm packages to install.
 
 ```sh
 node --test tests/unit/*.test.mjs tests/integration/*.test.mjs
 node --permission --allow-fs-read=. benchmark.mjs
+node bin/cli.mjs doctor
 node bin/cli.mjs serve --port 4399
 ```
 
-Open `http://127.0.0.1:4399` to compare Raw HTML vs Readability Markdown, `@eN` ARIA trees, and incremental turn diffs, inspect Firefox containers/cookies/prefs/add-ons and bounded HAR memory utilization, or paste your own HTML into the sandbox. Run `node bin/cli.mjs install-plan` to print the Native Messaging manifest, Windows registry key, and `user.js` flags for attaching `addon/` to a duplicated Floorp or Firefox Unbranded ESR profile.
+### Attach to a Duplicated Firefox Unbranded ESR or Floorp Profile
+
+Never attach privileged Experiment APIs to your primary daily-driver profile. Stage a self-contained host bundle first:
+
+```sh
+node bin/cli.mjs install-plan --write-dir ./staged-floorp-host
+```
+
+Then copy `staged-floorp-host/user.js` into a duplicated profile directory, register `floorp_agent_native.json` (Windows: import `register-windows.reg`; Linux: `~/.mozilla/native-messaging-hosts/`; macOS: `~/Library/Application Support/Mozilla/NativeMessagingHosts/`), load `addon/manifest.json` via `about:debugging`, and verify with `node bin/cli.mjs doctor`.
+
+### MCP Client Configuration & CLI RPC Examples
+
+Add to Claude Desktop, Cursor, or any stdio MCP client (omit `--connect` to test against the offline simulator, or pass `--connect` for the live browser pipe):
+
+```json
+{
+  "mcpServers": {
+    "gecko-agent-native": {
+      "command": "node",
+      "args": ["C:/Autonomous AI Studio/projects/floorp-agent-native/bin/cli.mjs", "mcp", "--connect", "\\\\.\\pipe\\floorp-agent-native-live"]
+    }
+  }
+}
+```
+
+Direct CLI JSON-RPC examples (auto-discovers the default `live` pipe when `--connect` is omitted):
+
+```sh
+node bin/cli.mjs rpc tabs.open '{"url":"https://example.org","cookieStoreId":"firefox-container-1"}'
+node bin/cli.mjs rpc page.snapshot '{"tabId":1}'
+node bin/cli.mjs rpc page.act '{"tabId":1,"ref":"@e1","action":"click"}'
+node bin/cli.mjs rpc har.export '{"tabId":1,"scrubSecrets":true,"maxBytes":524288}'
+node bin/cli.mjs rpc tabs.handoffHuman '{"tabId":1,"reason":"Complete login"}'
+```
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Agents["External Agents (MCP / CLI)"] <--> IPC["Warm IPC Daemon (Named Pipe / Socket)"]
+    Agents["External Agents (MCP / CLI)"] <--> IPC["Hardened IPC Broker (Named Pipe / 0600 Unix Socket + Auth)"]
     Sidebar["In-Browser Agent Sidebar"] <--> BG
-    IPC <-->|4-byte LE Native Messaging| BG["Privileged System Add-on (addon/background.js)"]
-    BG --> Exp["Gecko ExtensionAPI (Services.prefs · AddonManager · discardTab)"]
+    IPC <-->|4-byte LE Native Messaging| BG["Privileged Add-on (addon/background.js)"]
+    BG --> Exp["Gecko ExtensionAPI (Services.prefs · AddonManager · resource:// actors)"]
     BG --> Native["WebExtensions (contextualIdentities · cookies · webRequest)"]
-    BG <--> Actors["JSWindowActorParent / Child (WeakMap @eN Refs · Readability)"]
-    Native --> HAR["Bounded HAR 1.2 Ring Buffer (Hard Byte + Entry Caps)"]
+    BG <--> Actors["JSWindowActorParent / Child (WeakRef @eN · Readability)"]
+    Native --> HAR["Bounded HAR 1.2 Ring Buffer (Paginated < 900 KiB)"]
 ```
 
-## Comparison with Existing Tools
+### Protocol Method Namespaces (39 Methods)
 
-| Project | Control Layer | Firefox Containers & Full Prefs/Add-ons | Token-Compact Views | Memory-Leak Guard |
-| --- | --- | --- | --- | --- |
-| **Gecko Agent-Native** | Privileged Gecko `ExtensionAPI` + `JSWindowActor` + Native Messaging | Yes (`contextualIdentities`, `cookies`, `Services.prefs`, `AddonManager`) | Readability Markdown + `@eN` ARIA + turn-to-turn diff | Bounded HAR ring, `WeakMap` refs cleared on `pagehide`, tab hibernation |
-| `vercel-labs/agent-browser` | Rust daemon + CDP (Chromium) | No (Chromium profiles only) | `@eN` ARIA snapshots | Session lifecycle via daemon |
-| Lightpanda | Zig headless engine (CDP/BiDi) | No (headless only, no extensions) | External wrapper | Low baseline RAM |
-| Floorp `os-api` / `Floorp-OS-Plugin` | Local Floorp plugin endpoints | Partial (tabs & `/text` Markdown) | Basic Markdown | Not designed as bounded HAR/actor runtime |
+| Namespace | Methods | Default Policy |
+| --- | --- | --- |
+| `system.*` | `health`, `memoryStats`, `hibernateIdleTabs` | Enabled |
+| `tabs.*` | `list`, `open`, `openBackgroundWindow`, `close`, `navigate`, `handoffHuman` | Enabled |
+| `page.*` | `read`, `snapshot`, `peekSnapshot`, `diff`, `rawHtml`, `act` | Enabled (passwords redacted) |
+| `containers.*` | `list`, `create`, `remove` | Enabled |
+| `har.*` | `configure`, `export` (paginated), `clear`, `stats` | Enabled |
+| `agent.*` | `run`, `status`, `cancel` | Enabled |
+| `prefs.*` / `addons.*` / `cookies.*` | `prefs.get`/`list`/`snapshot` & `addons.list` read-only by default; `prefs.set`/`restore`, `addons.install`/`setEnabled`/`uninstall`, and `cookies.*` require explicit `--allow-privileged` | Least-privilege opt-in |
 
-## Zero-Leak & Token Benchmark
+## Browser Compatibility & Prior Art
 
-Measured across three fresh permission-scoped runs (`node --permission --allow-fs-read=. benchmark.mjs`) on Windows x64 / Node.js v24.19.0 executing **2,000** open -> read -> `@eN` snapshot -> turn diff -> navigate -> HAR -> close cycles across isolated containers with a 512 KiB / 200-entry HAR ceiling:
+| Target Browser | Unsigned `experiment_apis` Support | Notes |
+| --- | --- | --- |
+| **Firefox Unbranded ESR (128+)** | Supported via `user.js` (`extensions.experiments.enabled`, `xpinstall.signatures.required=false`) | Recommended base for lean long-running background sessions |
+| **Firefox Developer Edition / Nightly** | Supported via `user.js` | Good for rapid development; faster ABI churn than ESR |
+| **Floorp (ESR-based)** | Temporary install via `about:debugging`; permanent install requires unbranded/dev build or enterprise policy | Same Gecko APIs + Floorp workspaces/sidebar |
+| **Zen Browser / LibreWolf** | Same Gecko APIs; release builds enforce signing and may use fork-specific Native Messaging host directories | Verify fork Native Messaging path before attaching |
 
-| Run | Cycles/s | Read Token Reduction | `@eN` Act Reduction | Turn Diff vs `@eN` | HAR Bytes / Cap | Refs After Teardown | Steady Heap Drift |
+| Tool | Control Protocol | Strengths | Gecko Containers, Full Prefs & Extensions |
+| --- | --- | --- | --- |
+| **Gecko Agent-Native** | Privileged Gecko `ExtensionAPI` + `JSWindowActor` + Native Messaging | Native containers, bounded HAR, password redaction, least-privilege IPC, zero CDP | Yes |
+| `vercel-labs/agent-browser` | Rust daemon + CDP (Chromium) | Zero-setup install, fast Rust CLI, mature `@eN` ARIA snapshots | No (Chromium only) |
+| **Stagehand / Playwright** | CDP / WebDriver BiDi | Cross-browser CI maturity, zero signing friction, broad ecosystem | Partial (no `Services.prefs` or `AddonManager`) |
+| **Lightpanda** | Zig headless engine (CDP/BiDi) | Lowest RAM and fastest headless scraping speed | No (headless only, no extensions) |
+| **Floorp `os-api` / `Floorp-OS-Plugin`** | Local Floorp plugin HTTP API | Works on release Floorp without disabling extension signatures | Partial (tabs & basic `/text` Markdown) |
+
+## Offline Simulator & Token-Reduction Benchmark (Node.js Harness)
+
+Measured across three fresh permission-scoped runs (`node --permission --allow-fs-read=. benchmark.mjs`) on Windows x64 / Node.js v24.19.0 running **2,000** open -> read -> `@eN` snapshot -> diff -> navigate -> HAR -> close cycles against the **in-process Node.js simulator** with synthetic script/style-padded HTML and a heuristic BPE-like token estimator (512 KiB / 200-entry HAR ceiling):
+
+| Run | Sim Cycles/s | Read Reduction (est) | `@eN` Act Reduction (est) | Turn Diff vs `@eN` | HAR Bytes / Cap | Refs After Teardown | Steady Heap Drift |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 2,918.9 | 95.44% | 92.06% | 75.59% | 128.2 / 512 KiB | 0 | +0.65 MiB |
-| 2 | 3,191.8 | 95.44% | 92.06% | 75.59% | 128.2 / 512 KiB | 0 | +0.68 MiB |
-| 3 | 3,064.1 | 95.44% | 92.06% | 75.59% | 128.2 / 512 KiB | 0 | +0.65 MiB |
+| 1 | 4,532.4 | 95.44% | 92.06% | 75.59% | 128.2 / 512 KiB | 0 | -2.54 MiB |
+| 2 | 4,612.0 | 95.44% | 92.06% | 75.59% | 128.2 / 512 KiB | 0 | +2.97 MiB |
+| 3 | 4,534.3 | 95.44% | 92.06% | 75.59% | 128.2 / 512 KiB | 0 | +2.94 MiB |
 
-Peak RSS stayed ~85 MiB across all three runs, 1,800 older HAR records were deterministically evicted under the ceiling, and zero active DOM refs remained after teardown.
+Peak Node RSS stayed ~116–124 MiB across the 3 permission-scoped runs, and a separate 6,000-cycle GC soak measured `-0.01 MiB` steady heap drift (`5.44 -> 5.43 MiB`). **Live Firefox/Floorp Gecko process soak measurements remain pending** attachment to a live unbranded Gecko binary.
 
-## Trade-offs & Limits
+## Security & Trade-offs
 
-- **No anti-bot or CAPTCHA bypass:** When a page presents a login wall or human verification challenge, the content actor flags `humanGate.detected = true` and `tabs.handoffHuman` surfaces that tab to a visible window for manual completion.
-- **Privileged Experiment requirements:** Loading unsigned `experiment_apis` in production Gecko requires either **Firefox Unbranded ESR / Developer Edition** or enterprise/system add-on policy configuration on a duplicated Floorp profile (`extensions.experiments.enabled = true`).
-- **Offline harness vs live Gecko process:** The automated Node test suite and `benchmark.mjs` exercise the exact 28-method JSON-RPC contract, Native Messaging binary framing, MCP server, token snapshot/diff engine, bounded HAR ring buffer, and static validation of `addon/`. End-to-end execution inside a live Floorp GUI process requires attaching `addon/` to your duplicated Floorp/ESR profile via `node bin/cli.mjs install-plan`.
+- **Least-privilege by default:** `native-host`, `daemon`, and `mcp` default to read/act/tabs/containers/HAR + read-only prefs/add-ons. Enabling `prefs.set`, `addons.install`, or `cookies.*` requires explicit `--allow-privileged`, and `addons.install` additionally denies all paths unless the operator sets `extensions.agentNative.allowedAddonDirs` (blocking UNC/SMB paths, traversal, and symlinks).
+- **Hardened local surfaces:** The HTTP workbench enforces loopback `Host` validation, `Origin` verification, CSP `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, and a per-boot `X-Agent-Token` on every `/api/*` endpoint (`GET` and `POST`). On Unix, IPC sockets live in a `0o700` user-private runtime directory with `0o600` permissions, live-socket hijack refusal, and optional `--token` authentication.
+- **No anti-bot or CAPTCHA bypass:** When a page presents a login or human verification gate, `humanGate.detected` triggers `tabs.handoffHuman` to surface that tab to a visible window for manual completion.
+- **Why privileged Experiment APIs instead of WebDriver BiDi:** Standard W3C WebDriver BiDi avoids signature setup and works across browsers, but does not expose Firefox Multi-Account Containers (`contextualIdentities`), arbitrary `Services.prefs` snapshot/restore, `AddonManager` lifecycle, or an embedded in-browser sidebar runner.
+- **HAR body capture caveats:** `webRequest.filterResponseData` captures textual HTTP response bodies up to `maxBodyBytesPerEntry` and disconnects immediately upon hitting the byte cap (skipping binary/3xx responses); it does not capture service-worker internals or socket-level DNS/TLS sub-timings available in DevTools.

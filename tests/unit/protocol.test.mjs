@@ -1,8 +1,20 @@
 import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { encodeNativeMessage, NativeMessageDecoder } from '../../host/native-messaging.mjs';
-import { CAPABILITIES, createCapabilityPolicy, scrubHeadersForAudit } from '../../protocol/capabilities.mjs';
 import {
+  attachNativeMessagingStreams,
+  encodeNativeMessage,
+  NativeMessageDecoder,
+} from '../../host/native-messaging.mjs';
+import {
+  ALL_CAPABILITIES,
+  CAPABILITIES,
+  createCapabilityPolicy,
+  SAFE_DEFAULT_CAPABILITIES,
+  scrubHeadersForAudit,
+} from '../../protocol/capabilities.mjs';
+import {
+  clampFiniteInt,
   createRequest,
   ERROR_CODES,
   METHODS,
@@ -10,14 +22,13 @@ import {
   validateIncomingRequest,
 } from '../../protocol/schema.mjs';
 
-test('Native Messaging 4-byte LE framing handles split chunks, coalesced frames, and rejects oversized frames', () => {
+test('Native Messaging 4-byte LE framing handles split chunks, coalesced frames, corrupt JSON recovery, and concurrent non-blocking dispatch', async () => {
   const m1 = createRequest(1, METHODS.HEALTH);
   const m2 = createRequest(2, METHODS.TABS_LIST);
   const combined = Buffer.concat([encodeNativeMessage(m1), encodeNativeMessage(m2)]);
 
   const decoder = new NativeMessageDecoder(4096);
   const decoded = [];
-  // Feed 1 byte at a time to stress partial header & payload reassembly
   for (let i = 0; i < combined.length; i++) {
     decoded.push(...decoder.push(combined.subarray(i, i + 1)));
   }
@@ -32,24 +43,96 @@ test('Native Messaging 4-byte LE framing handles split chunks, coalesced frames,
   badHeader.writeUInt32LE(999_999, 0);
   assert.throws(() => decoder.push(badHeader), RangeError);
   assert.equal(decoder.bufferedBytes, 0, 'error resets buffer so invalid bytes never linger');
+
+  // Corrupt JSON payload MUST be consumed before throwing so the next valid frame succeeds cleanly!
+  const corruptPayload = Buffer.from('{bad json', 'utf8');
+  const corruptFrame = Buffer.alloc(4 + corruptPayload.length);
+  corruptFrame.writeUInt32LE(corruptPayload.length, 0);
+  corruptPayload.copy(corruptFrame, 4);
+  assert.throws(() => decoder.push(corruptFrame), SyntaxError);
+  assert.equal(decoder.bufferedBytes, 0, 'corrupt JSON frame must be dropped cleanly from buffer');
+  const afterCorrupt = decoder.push(encodeNativeMessage(m1));
+  assert.equal(afterCorrupt.length, 1);
+  assert.deepEqual(afterCorrupt[0], m1);
+
+  // Concurrent non-blocking dispatch: a slow first frame must NOT block a coalesced second frame!
+  const inStream = new PassThrough();
+  const outStream = new PassThrough();
+  let releaseFirst;
+  let firstActive = false;
+  let secondRanWhileFirstBlocked = false;
+  const firstPending = new Promise((r) => { releaseFirst = r; });
+  const bridge = attachNativeMessagingStreams(inStream, outStream, async (msg) => {
+    if (msg.id === 'slow') {
+      firstActive = true;
+      await firstPending;
+      firstActive = false;
+      return { jsonrpc: '2.0', id: 'slow', result: 'slow-done' };
+    }
+    secondRanWhileFirstBlocked = firstActive;
+    releaseFirst();
+    return { jsonrpc: '2.0', id: 'fast', result: 'fast-done' };
+  });
+
+  const outDec = new NativeMessageDecoder();
+  const replies = await new Promise((resolve) => {
+    const out = [];
+    outStream.on('data', (chunk) => {
+      for (const frame of outDec.push(chunk)) {
+        out.push(frame);
+        if (out.length === 2) resolve(out);
+      }
+    });
+    inStream.write(Buffer.concat([
+      encodeNativeMessage({ jsonrpc: '2.0', id: 'slow', method: METHODS.AGENT_RUN }),
+      encodeNativeMessage({ jsonrpc: '2.0', id: 'fast', method: METHODS.HEALTH }),
+    ]));
+  });
+  bridge.detach();
+  assert.equal(replies.length, 2);
+  assert.equal(secondRanWhileFirstBlocked, true, 'second coalesced frame must execute concurrently while first frame awaits');
 });
 
-test('JSON-RPC request validation and scoped capability policy enforce boundaries', () => {
+test('clampFiniteInt rejects NaN, Infinity, strings, null, and booleans instead of bypassing numeric ceilings', () => {
+  assert.equal(clampFiniteInt(undefined, 100, 10, 500, 'x'), 100);
+  assert.equal(clampFiniteInt(250, 100, 10, 500, 'x'), 250);
+  assert.equal(clampFiniteInt(9999, 100, 10, 500, 'x'), 500);
+  assert.equal(clampFiniteInt(2, 100, 10, 500, 'x'), 10);
+  for (const bad of [NaN, Infinity, -Infinity, 'abc', '', 'NaN', null, true, false, {}]) {
+    assert.throws(() => clampFiniteInt(bad, 100, 10, 500, 'limit'), TypeError, `Expected TypeError for ${String(bad)}`);
+  }
+});
+
+test('JSON-RPC request validation and least-privilege capability policy enforce boundaries', () => {
   const ok = validateIncomingRequest(createRequest(7, METHODS.PREFS_GET, { name: 'a.b' }));
   assert.equal(ok.ok, true);
   assert.equal(validateIncomingRequest({ jsonrpc: '2.0', method: 'evil.eval' }).code, ERROR_CODES.METHOD_NOT_FOUND);
   assert.equal(validateIncomingRequest({ jsonrpc: '1.0', method: METHODS.HEALTH }).code, ERROR_CODES.INVALID_REQUEST);
 
-  const policy = createCapabilityPolicy([CAPABILITIES.READ, CAPABILITIES.PREFS, CAPABILITIES.COOKIES], {
+  // Least-privilege default denies privileged prefs writes, addon installs, and cookies
+  const safeDefault = createCapabilityPolicy(SAFE_DEFAULT_CAPABILITIES);
+  assert.equal(safeDefault.canInvoke(METHODS.PAGE_READ).allowed, true);
+  assert.equal(safeDefault.canInvoke(METHODS.PREFS_GET).allowed, true);
+  assert.equal(safeDefault.canInvoke(METHODS.ADDONS_LIST).allowed, true);
+  assert.equal(safeDefault.canInvoke(METHODS.PREFS_SET).allowed, false);
+  assert.equal(safeDefault.canInvoke(METHODS.ADDONS_INSTALL).allowed, false);
+  assert.equal(safeDefault.canInvoke(METHODS.COOKIES_LIST).allowed, false);
+
+  // Container-scoped policy checks cookieStoreId, importJar items, and blocks unscoped har.clear
+  const policy = createCapabilityPolicy(ALL_CAPABILITIES, {
     readOnlyPrefs: true,
     allowedContainerIds: ['firefox-container-1'],
   });
   assert.equal(policy.canInvoke(METHODS.PAGE_READ).allowed, true);
   assert.equal(policy.canInvoke(METHODS.PREFS_GET).allowed, true);
   assert.equal(policy.canInvoke(METHODS.PREFS_SET).allowed, false);
-  assert.equal(policy.canInvoke(METHODS.ADDONS_INSTALL).allowed, false);
   assert.equal(policy.canInvoke(METHODS.COOKIES_LIST, { cookieStoreId: 'firefox-container-1' }).allowed, true);
   assert.equal(policy.canInvoke(METHODS.COOKIES_LIST, { cookieStoreId: 'firefox-container-2' }).allowed, false);
+  assert.equal(policy.canInvoke(METHODS.COOKIES_IMPORT_JAR, {
+    cookies: [{ name: 'a', value: '1', domain: 'x.test', cookieStoreId: 'firefox-container-2' }],
+  }).allowed, false, 'importJar must reject per-cookie disallowed container');
+  assert.equal(policy.canInvoke(METHODS.HAR_CLEAR, {}).allowed, false, 'unscoped har.clear must be denied inside container scope');
+  assert.equal(policy.canInvoke(METHODS.HAR_CLEAR, { cookieStoreId: 'firefox-container-1' }).allowed, true);
 });
 
 test('control-char sanitization and header audit scrubbing strip dangerous tokens', () => {

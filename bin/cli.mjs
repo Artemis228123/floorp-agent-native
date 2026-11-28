@@ -1,25 +1,37 @@
 #!/usr/bin/env node
 /**
- * Floorp Agent-Native CLI.
+ * Gecko Agent-Native CLI (Floorp & Firefox ESR).
  * Commands:
- *   serve [--port 0] [--no-open]   Launch local interactive Control & Token-Savings Workbench
- *   daemon [--session default]     Run warm local IPC daemon (Named Pipe / Unix socket)
- *   mcp                            Run MCP stdio server for external AI coding agents
- *   native-host                    Run Firefox/Floorp Native Messaging stdio host
- *   install-plan [--json]          Print safe Floorp attachment manifest, registry & user.js plan
- *   soak [--cycles 500]            Run zero-memory-leak soak stress test and print telemetry
+ *   serve [--port 0] [--connect <pipe>]  Control & Token-Savings Workbench (hardened HTTP)
+ *   native-host [--session live]         Live Firefox/Floorp Native Messaging <-> IPC broker
+ *   daemon [--session default]           Warm local IPC daemon (offline simulator)
+ *   mcp [--connect <pipe>]               MCP JSON-RPC 2.0 stdio server
+ *   rpc <method> [json] [--connect <p>]  Invoke a single RPC on a live IPC daemon
+ *   install-plan [--write-dir <dir>]     Preview or stage Floorp/ESR attachment files
+ *   doctor [--connect <pipe>] [--json]   Validate Node, add-on files, launchers, and live IPC pipe
+ *   soak [--cycles 500]                  Run offline simulator bounded-memory soak test
  */
 
-import { readFileSync } from 'node:fs';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { FloorpNativeRuntime } from '../host/browser-simulator.mjs';
-import { buildInstallPlan } from '../host/installer.mjs';
-import { defaultIpcEndpoint, startIpcDaemon } from '../host/ipc-server.mjs';
+import { buildInstallPlan, stageInstallFiles } from '../host/installer.mjs';
+import { defaultIpcEndpoint, sendIpcRequest, startIpcDaemon } from '../host/ipc-server.mjs';
+import { LiveNativeMessagingBridge } from '../host/live-bridge.mjs';
 import { createMcpHandler } from '../host/mcp-server.mjs';
-import { attachNativeMessagingStreams } from '../host/native-messaging.mjs';
-import { METHODS } from '../protocol/schema.mjs';
+import { ALL_CAPABILITIES, createCapabilityPolicy, SAFE_DEFAULT_CAPABILITIES } from '../protocol/capabilities.mjs';
+import {
+  clampFiniteInt,
+  createErrorResponse,
+  ERROR_CODES,
+  MAX_IPC_LINE_BYTES,
+  METHODS,
+  VALID_METHOD_SET,
+} from '../protocol/schema.mjs';
 import { buildAriaSnapshot } from '../snapshot-engine/aria-tree.mjs';
 import { diffAriaSnapshots } from '../snapshot-engine/diff-engine.mjs';
 import { extractReadableMarkdown } from '../snapshot-engine/readability.mjs';
@@ -28,141 +40,324 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const UI_DIR = path.join(REPO_ROOT, 'ui');
 
+const BOOLEAN_FLAGS = new Set(['json', 'no-open', 'allow-privileged', 'help']);
+
 function parseArgs(argv) {
   const args = argv.slice(2);
-  const cmd = args[0] ?? 'help';
+  let cmd = args[0] ?? 'help';
+  // Firefox Native Messaging launches `<hostPath> <manifestPath.json> <extensionId>` directly
+  if (cmd.endsWith('.json') || cmd === 'agent-native@floorp.local') {
+    return { cmd: 'native-host', positionals: args, flags: Object.create(null) };
+  }
+  const positionals = [];
   const flags = Object.create(null);
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
     if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq > 2) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+        continue;
+      }
       const key = a.slice(2);
+      if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = true;
+        continue;
+      }
       const next = args[i + 1];
-      if (next && !next.startsWith('--')) {
+      if (next !== undefined && !next.startsWith('--')) {
         flags[key] = next;
         i++;
       } else {
         flags[key] = true;
       }
+    } else {
+      positionals.push(a);
     }
   }
-  return { cmd, flags };
+  return { cmd, positionals, flags };
 }
 
 function readBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
     req.on('data', (c) => {
+      if (settled) return;
       total += c.length;
       if (total > maxBytes) {
-        req.destroy();
-        reject(new Error('Request body exceeds 1 MiB limit'));
+        const err = new Error('Request body exceeds 1 MiB limit');
+        err.statusCode = 413;
+        finish(err);
+        req.pause();
         return;
       }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+    req.once('end', () => finish(null, Buffer.concat(chunks).toString('utf8')));
+    req.once('aborted', () => finish(new Error('Client aborted request body')));
+    req.once('close', () => {
+      if (!req.complete) finish(new Error('Connection closed before request body completed'));
+    });
+    req.once('error', (err) => finish(err));
   });
 }
 
+function createRemoteRuntimeProxy(endpoint, authToken = undefined) {
+  return {
+    handleJsonRpc(msg) {
+      return sendIpcRequest(endpoint, msg, { authToken });
+    },
+    async invoke(method, params = {}) {
+      const reply = await sendIpcRequest(endpoint, { jsonrpc: '2.0', id: Date.now(), method, params }, { authToken });
+      if (reply.error) throw new Error(reply.error.message);
+      return reply.result;
+    },
+    getHumanHandoffs() {
+      return [];
+    },
+  };
+}
+
+function isAllowedLoopbackHost(hostHeader, actualPort) {
+  if (!hostHeader) return false;
+  return hostHeader === `127.0.0.1:${actualPort}` || hostHeader === `localhost:${actualPort}`;
+}
+
+function isAllowedOrigin(originHeader, actualPort) {
+  if (!originHeader) return true;
+  return originHeader === `http://127.0.0.1:${actualPort}` || originHeader === `http://localhost:${actualPort}`;
+}
+
+/**
+ * Byte-length-safe constant-time token comparison (immune to multi-byte UTF-8 RangeError crashes).
+ */
+export function tokensMatch(expected, actual) {
+  if (typeof actual !== 'string' || typeof expected !== 'string') return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(actual, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+const SECURITY_HEADERS = Object.freeze({
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+});
+
 export async function startWorkbenchServer(runtime, port = 0) {
+  const sessionToken = randomBytes(24).toString('hex');
+  let actualPort = port;
+
   const staticFiles = new Map([
-    ['/', { file: path.join(UI_DIR, 'index.html'), type: 'text/html; charset=utf-8' }],
-    ['/index.html', { file: path.join(UI_DIR, 'index.html'), type: 'text/html; charset=utf-8' }],
     ['/styles.css', { file: path.join(UI_DIR, 'styles.css'), type: 'text/css; charset=utf-8' }],
     ['/app.js', { file: path.join(UI_DIR, 'app.js'), type: 'application/javascript; charset=utf-8' }],
   ]);
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    if (req.method === 'GET' && staticFiles.has(url.pathname)) {
-      const meta = staticFiles.get(url.pathname);
-      res.writeHead(200, { 'Content-Type': meta.type, 'Cache-Control': 'no-store' });
-      res.end(readFileSync(meta.file));
-      return;
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/state') {
-      const [health, tabs, containers, cookies, prefs, addons, harStats] = await Promise.all([
-        runtime.invoke(METHODS.HEALTH),
-        runtime.invoke(METHODS.TABS_LIST),
-        runtime.invoke(METHODS.CONTAINERS_LIST),
-        runtime.invoke(METHODS.COOKIES_LIST),
-        runtime.invoke(METHODS.PREFS_SNAPSHOT),
-        runtime.invoke(METHODS.ADDONS_LIST),
-        runtime.invoke(METHODS.HAR_STATS),
-      ]);
-      const primaryTabId = tabs[0]?.tabId ?? 1;
-      const [readView, actView, harExport] = await Promise.all([
-        runtime.invoke(METHODS.PAGE_READ, { tabId: primaryTabId }),
-        runtime.invoke(METHODS.PAGE_SNAPSHOT, { tabId: primaryTabId }),
-        runtime.invoke(METHODS.HAR_EXPORT, { scrubSecrets: true }),
-      ]);
-      const memory = await runtime.invoke(METHODS.MEMORY_STATS);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
-        health,
-        memory,
-        tabs,
-        containers,
-        cookies,
-        prefs: prefs.prefs,
-        addons,
-        harStats,
-        harEntries: harExport.log.entries,
-        readView,
-        actView,
-        handoffs: runtime.getHumanHandoffs(),
-        installPlan: buildInstallPlan(REPO_ROOT),
-      }));
-      return;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/rpc') {
-      try {
-        const raw = await readBody(req);
-        const msg = JSON.parse(raw);
-        const reply = await runtime.handleJsonRpc(msg);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(reply));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+    try {
+      // Defense against DNS rebinding: strictly require loopback Host matching bound port
+      if (!isAllowedLoopbackHost(req.headers.host, actualPort)) {
+        res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Forbidden Host header (DNS rebinding guard)' }));
+        return;
       }
-      return;
-    }
 
-    if (req.method === 'POST' && url.pathname === '/api/sandbox/analyze') {
-      try {
-        const raw = await readBody(req);
-        const body = JSON.parse(raw);
-        const html = String(body.html ?? '');
-        const pageUrl = String(body.url ?? 'https://custom.local/page');
-        const read = extractReadableMarkdown(html, { url: pageUrl });
-        const act = buildAriaSnapshot(html, { url: pageUrl, snapshotVersion: 1 });
-        const mutated = html.includes('</button>')
-          ? html.replace('</button>', ' (updated)</button>')
-          : `${html}<button>Confirm</button>`;
-        const act2 = buildAriaSnapshot(mutated, { url: pageUrl, snapshotVersion: 2 });
-        const diff = diffAriaSnapshots(act, act2);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ read, act, diff }));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      const url = new URL(req.url ?? '/', `http://127.0.0.1:${actualPort}`);
+
+      if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
+        const rawHtml = readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
+        const injected = rawHtml.replace('</head>', `  <meta name="agent-token" content="${sessionToken}">\n</head>`);
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+        });
+        res.end(injected);
+        return;
       }
-      return;
-    }
 
-    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ error: 'Not found' }));
+      if (req.method === 'GET' && staticFiles.has(url.pathname)) {
+        const meta = staticFiles.get(url.pathname);
+        res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': meta.type });
+        res.end(readFileSync(meta.file));
+        return;
+      }
+
+      // All /api/* endpoints require Origin check + per-boot X-Agent-Token (prevents GET & POST CSRF!)
+      if (url.pathname.startsWith('/api/')) {
+        if (!isAllowedOrigin(req.headers.origin, actualPort)) {
+          res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Forbidden cross-origin API request' }));
+          return;
+        }
+        if (!tokensMatch(sessionToken, req.headers['x-agent-token'])) {
+          res.writeHead(401, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Missing or invalid X-Agent-Token header' }));
+          return;
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/state') {
+        // Strictly read-only queries (PREFS_LIST + PAGE_PEEK_SNAPSHOT) so dashboard polling
+        // NEVER invalidates live agent @eN refs or churns preference snapshots!
+        const [health, tabs, containers, cookies, prefsRes, addons, harStats, harExport] = await Promise.all([
+          runtime.invoke(METHODS.HEALTH),
+          runtime.invoke(METHODS.TABS_LIST),
+          runtime.invoke(METHODS.CONTAINERS_LIST),
+          runtime.invoke(METHODS.COOKIES_LIST).catch(() => []),
+          runtime.invoke(METHODS.PREFS_LIST),
+          runtime.invoke(METHODS.ADDONS_LIST),
+          runtime.invoke(METHODS.HAR_STATS),
+          runtime.invoke(METHODS.HAR_EXPORT, { scrubSecrets: true }),
+        ]);
+
+        const primaryTabId = Array.isArray(tabs) && tabs.length > 0 ? tabs[0].tabId : null;
+        let readView = null;
+        let actView = null;
+        if (primaryTabId !== null) {
+          [readView, actView] = await Promise.all([
+            runtime.invoke(METHODS.PAGE_READ, { tabId: primaryTabId }).catch(() => null),
+            runtime.invoke(METHODS.PAGE_PEEK_SNAPSHOT, { tabId: primaryTabId }).catch(() => null),
+          ]);
+        }
+        const memory = await runtime.invoke(METHODS.MEMORY_STATS);
+
+        res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          health,
+          memory,
+          tabs,
+          containers,
+          cookies,
+          prefs: prefsRes?.prefs ?? [],
+          addons,
+          harStats,
+          harEntries: harExport?.log?.entries ?? [],
+          readView,
+          actView,
+          handoffs: typeof runtime.getHumanHandoffs === 'function' ? runtime.getHumanHandoffs() : [],
+          installPlan: buildInstallPlan(REPO_ROOT),
+        }));
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/rpc') {
+        let raw;
+        try {
+          raw = await readBody(req);
+        } catch (bodyErr) {
+          const code = bodyErr?.statusCode ?? 400;
+          res.writeHead(code, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: bodyErr instanceof Error ? bodyErr.message : String(bodyErr) }));
+          return;
+        }
+        try {
+          const msg = JSON.parse(raw);
+          const reply = await runtime.handleJsonRpc(msg);
+          res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(reply));
+        } catch (err) {
+          res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/sandbox/analyze') {
+        let raw;
+        try {
+          raw = await readBody(req);
+        } catch (bodyErr) {
+          const code = bodyErr?.statusCode ?? 400;
+          res.writeHead(code, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: bodyErr instanceof Error ? bodyErr.message : String(bodyErr) }));
+          return;
+        }
+        try {
+          const body = JSON.parse(raw);
+          const html = String(body.html ?? '');
+          const pageUrl = String(body.url ?? 'https://custom.local/page');
+          const read = extractReadableMarkdown(html, { url: pageUrl });
+          const act = buildAriaSnapshot(html, { url: pageUrl, snapshotVersion: 1 });
+          const mutated = html.includes('</button>')
+            ? html.replace('</button>', ' (updated)</button>')
+            : `${html}<button>Confirm</button>`;
+          const act2 = buildAriaSnapshot(mutated, { url: pageUrl, snapshotVersion: 2 });
+          const diff = diffAriaSnapshots(act, act2);
+          res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ read, act, diff }));
+        } catch (err) {
+          res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+        }
+        return;
+      }
+
+      res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(502, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Internal workbench error' }));
+      }
+    }
   });
+
+  server.requestTimeout = 15_000;
+  server.headersTimeout = 10_000;
 
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   const addr = server.address();
-  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
-  return { server, url: `http://127.0.0.1:${actualPort}`, port: actualPort };
+  actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  return { server, url: `http://127.0.0.1:${actualPort}`, port: actualPort, sessionToken };
+}
+
+async function runDoctor(flags) {
+  const endpoint = flags.connect ? String(flags.connect) : defaultIpcEndpoint(flags.session ?? 'live');
+  const checks = [];
+  const major = Number(process.versions.node.split('.')[0]);
+  checks.push({ check: 'node-version', ok: major >= 22, detail: `Node ${process.version} (v24 recommended for unflagged --permission)` });
+
+  for (const rel of [
+    'addon/manifest.json',
+    'addon/experiment/schema.json',
+    'addon/experiment/api.js',
+    'addon/actors/AgentNativeParent.sys.mjs',
+    'addon/actors/AgentNativeChild.sys.mjs',
+    'addon/background.js',
+    'bin/native-host.cmd',
+    'bin/native-host.sh',
+  ]) {
+    const ok = existsSync(path.join(REPO_ROOT, rel));
+    checks.push({ check: `file:${rel}`, ok, detail: ok ? 'present' : 'missing' });
+  }
+
+  let liveReachable = false;
+  let liveDetail = 'No live daemon listening on endpoint (expected when Floorp/Firefox add-on is not currently attached)';
+  try {
+    const res = await sendIpcRequest(endpoint, { jsonrpc: '2.0', id: 1, method: METHODS.HEALTH, params: {} }, { timeoutMs: 800, authToken: flags.token ? String(flags.token) : undefined });
+    if (res?.result?.ok) {
+      liveReachable = true;
+      liveDetail = `Connected to ${res.result.engine ?? 'runtime'} at ${endpoint}`;
+    } else if (res?.error) {
+      liveDetail = `Endpoint reachable but returned error ${res.error.code}: ${res.error.message}`;
+    }
+  } catch {
+    // Offline is expected before browser attachment
+  }
+  checks.push({ check: 'ipc-live-endpoint', ok: liveReachable, optional: true, detail: liveDetail });
+
+  const requiredOk = checks.filter(c => !c.optional).every(c => c.ok);
+  return { ok: requiredOk, endpoint, checks };
 }
 
 async function runSoak(cycles = 500) {
@@ -198,6 +393,7 @@ async function runSoak(cycles = 500) {
   const readReductionPct = Number((((totalRawTokens - totalReadTokens) / Math.max(1, totalRawTokens)) * 100).toFixed(2));
   const actReductionPct = Number((((totalRawTokens - totalActTokens) / Math.max(1, totalRawTokens)) * 100).toFixed(2));
   return {
+    mode: 'offline-simulator-soak',
     cycles,
     readReductionPct,
     actReductionPct,
@@ -210,57 +406,106 @@ async function runSoak(cycles = 500) {
 }
 
 async function main() {
-  const { cmd, flags } = parseArgs(process.argv);
+  const { cmd, positionals, flags } = parseArgs(process.argv);
+  const authToken = flags.token ? String(flags.token) : (process.env.FLOORP_AGENT_TOKEN || undefined);
+  const policy = createCapabilityPolicy(flags['allow-privileged'] ? ALL_CAPABILITIES : SAFE_DEFAULT_CAPABILITIES);
 
   if (cmd === 'serve') {
-    const runtime = new FloorpNativeRuntime();
-    const port = Number(flags.port ?? 0);
+    const runtime = flags.connect
+      ? createRemoteRuntimeProxy(String(flags.connect), authToken)
+      : new FloorpNativeRuntime({ policy: createCapabilityPolicy(ALL_CAPABILITIES) });
+    const port = clampFiniteInt(flags.port, 0, 0, 65535, 'port');
     const { url } = await startWorkbenchServer(runtime, port);
-    console.log(`Floorp Agent-Native Workbench listening at ${url}`);
+    console.log(`Gecko Agent-Native Workbench listening at ${url}`);
     return;
   }
 
   if (cmd === 'daemon') {
-    const runtime = new FloorpNativeRuntime();
+    const runtime = new FloorpNativeRuntime({ policy });
     const endpoint = flags.endpoint ?? defaultIpcEndpoint(flags.session ?? 'default');
-    const daemon = await startIpcDaemon(runtime, { endpoint });
-    console.log(`Floorp Agent-Native IPC daemon listening on ${daemon.endpoint}`);
+    const daemon = await startIpcDaemon(runtime, { endpoint, authToken });
+    console.log(`Gecko Agent-Native IPC daemon listening on ${daemon.endpoint} (privileged=${Boolean(flags['allow-privileged'])}, auth=${daemon.authRequired})`);
     process.on('SIGINT', async () => { await daemon.close(); process.exit(0); });
     return;
   }
 
+  if (cmd === 'native-host') {
+    const endpoint = flags.endpoint ?? defaultIpcEndpoint(flags.session ?? 'live');
+    const bridge = new LiveNativeMessagingBridge(process.stdin, process.stdout, { policy });
+    const daemon = await startIpcDaemon(bridge, { endpoint, authToken });
+    const shutdown = async () => {
+      bridge.close();
+      await daemon.close();
+      process.exit(0);
+    };
+    process.stdin.once('end', shutdown);
+    process.on('SIGINT', shutdown);
+    return;
+  }
+
   if (cmd === 'mcp') {
-    const runtime = new FloorpNativeRuntime();
+    const runtime = flags.connect
+      ? createRemoteRuntimeProxy(String(flags.connect), authToken)
+      : new FloorpNativeRuntime({ policy });
     const handleMcp = createMcpHandler(runtime);
+    const decoder = new StringDecoder('utf8');
     let buf = '';
-    process.stdin.setEncoding('utf8');
     process.stdin.on('data', async (chunk) => {
-      buf += chunk;
+      buf += decoder.write(chunk);
+      if (Buffer.byteLength(buf, 'utf8') > MAX_IPC_LINE_BYTES) {
+        buf = '';
+        process.stdout.write(`${JSON.stringify(createErrorResponse(null, ERROR_CODES.MESSAGE_TOO_LARGE, 'MCP stdio line exceeds max byte cap'))}\n`);
+        return;
+      }
       let nl;
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        const msg = JSON.parse(line);
-        const reply = await handleMcp(msg);
-        process.stdout.write(`${JSON.stringify(reply)}\n`);
+        try {
+          const msg = JSON.parse(line);
+          const reply = await handleMcp(msg);
+          if (reply !== undefined) {
+            process.stdout.write(`${JSON.stringify(reply)}\n`);
+          }
+        } catch (err) {
+          process.stdout.write(`${JSON.stringify(createErrorResponse(null, ERROR_CODES.PARSE_ERROR, err instanceof Error ? err.message : 'Invalid JSON'))}\n`);
+        }
       }
     });
     return;
   }
 
-  if (cmd === 'native-host') {
-    const runtime = new FloorpNativeRuntime();
-    attachNativeMessagingStreams(process.stdin, process.stdout, (msg) => runtime.handleJsonRpc(msg));
+  if (cmd === 'rpc') {
+    const method = positionals[0];
+    if (!method || !VALID_METHOD_SET.has(method)) {
+      throw new Error(`Invalid or missing RPC method "${String(method ?? '')}". See README.md for valid methods.`);
+    }
+    const params = positionals[1] ? JSON.parse(positionals[1]) : {};
+    const endpoint = flags.connect ? String(flags.connect) : defaultIpcEndpoint(flags.session ?? 'live');
+    const reply = await sendIpcRequest(endpoint, { jsonrpc: '2.0', id: 1, method, params }, { authToken });
+    console.log(JSON.stringify(reply, null, 2));
+    return;
+  }
+
+  if (cmd === 'doctor') {
+    const report = await runDoctor(flags);
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.ok) process.exitCode = 1;
     return;
   }
 
   if (cmd === 'install-plan') {
+    if (flags['write-dir']) {
+      const staged = stageInstallFiles(REPO_ROOT, String(flags['write-dir']));
+      console.log(JSON.stringify(staged, null, 2));
+      return;
+    }
     const plan = buildInstallPlan(REPO_ROOT);
     if (flags.json) {
       console.log(JSON.stringify(plan, null, 2));
     } else {
-      console.log('=== Floorp Agent-Native Attachment Plan ===\n');
+      console.log('=== Gecko Agent-Native Attachment Plan (Floorp & Firefox ESR) ===\n');
       for (const s of plan.steps) console.log(s);
       console.log('\n--- user.js snippet ---\n' + plan.userJsSnippet);
       console.log('\n--- Native Messaging manifest ---\n' + JSON.stringify(plan.nativeManifest, null, 2));
@@ -269,20 +514,22 @@ async function main() {
   }
 
   if (cmd === 'soak') {
-    const cycles = Math.max(10, Number(flags.cycles ?? 500));
+    const cycles = clampFiniteInt(flags.cycles, 500, 10, 50_000, 'cycles');
     const report = await runSoak(cycles);
     console.log(JSON.stringify(report, null, 2));
     return;
   }
 
   console.log([
-    'Floorp Agent-Native CLI',
-    '  node bin/cli.mjs serve [--port 0] [--no-open]   Interactive Control & Token-Savings Workbench',
-    '  node bin/cli.mjs daemon [--session default]     Warm local Named Pipe / Unix Socket IPC daemon',
-    '  node bin/cli.mjs mcp                            MCP JSON-RPC stdio server for external agents',
-    '  node bin/cli.mjs native-host                    Firefox/Floorp Native Messaging stdio host',
-    '  node bin/cli.mjs install-plan [--json]          Print Floorp profile & Native Messaging setup plan',
-    '  node bin/cli.mjs soak [--cycles 500]            Run bounded-memory leak soak benchmark',
+    'Gecko Agent-Native CLI (Floorp & Firefox ESR)',
+    '  node bin/cli.mjs serve [--port 0] [--connect <pipe>]            Control & Token-Savings Workbench',
+    '  node bin/cli.mjs native-host [--session live] [--allow-privileged] Live Native Messaging <-> IPC broker',
+    '  node bin/cli.mjs daemon [--session default] [--allow-privileged] Warm local IPC daemon (offline simulator)',
+    '  node bin/cli.mjs mcp [--connect <pipe>] [--token <t>]           MCP JSON-RPC 2.0 stdio server',
+    '  node bin/cli.mjs rpc <method> [json] [--connect <pipe>]         Invoke a single RPC on a live IPC daemon',
+    '  node bin/cli.mjs doctor [--connect <pipe>] [--json]             Check files, launchers, and live IPC health',
+    '  node bin/cli.mjs install-plan [--write-dir <dir>]               Preview or stage Floorp/ESR attachment files',
+    '  node bin/cli.mjs soak [--cycles 500]                            Run offline simulator bounded-memory soak',
   ].join('\n'));
 }
 

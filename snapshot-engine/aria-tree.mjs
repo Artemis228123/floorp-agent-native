@@ -1,16 +1,20 @@
 /**
  * Compact Accessibility / Interactive Element Tree extractor with deterministic
  * short-lived refs (@e1, @e2...) and fail-fast visibility / occlusion metadata.
- * Mirrors the in-browser JSWindowActorChild DOM walker so both live Floorp tabs
- * and offline/headless tests produce identical token-compact output.
+ * Uses a real quote-aware HTML tag tokenizer and ancestor stack:
+ *  - Handles `>` inside quoted attribute values cleanly
+ *  - Determines modal membership via real DOM ancestry (<dialog open> or aria-modal="true") — zero fixture-only attributes
+ *  - Propagates ancestor hidden / display:none / aria-hidden="true"
+ *  - Redacts <input type="password"> values from snapshots and text
+ *  - Uses WeakRef-backed EphemeralRefRegistry so detached nodes are never strongly pinned
  */
 
-import { sanitizeControlChars } from '../protocol/schema.mjs';
+import { clampFiniteInt, sanitizeControlChars } from '../protocol/schema.mjs';
 import { decodeHtmlEntities } from './readability.mjs';
 import { computeSavingsReport } from './tokenizer.mjs';
 
 const INTERACTIVE_TAGS = new Set([
-  'a', 'button', 'input', 'select', 'textarea', 'details', 'summary', 'option',
+  'a', 'button', 'input', 'select', 'textarea', 'summary',
 ]);
 
 const INTERACTIVE_ROLES = new Set([
@@ -18,25 +22,104 @@ const INTERACTIVE_ROLES = new Set([
   'combobox', 'listbox', 'option', 'tab', 'menuitem', 'slider', 'spinbutton',
 ]);
 
-const HUMAN_GATE_PATTERNS = [
-  /verify\s+you\s+are\s+human/i,
-  /just\s+a\s+moment/i,
-  /checking\s+your\s+browser/i,
-  /complete\s+the\s+(?:security\s+)?captcha/i,
-  /cf-turnstile|g-recaptcha|h-captcha/i,
-  /two-factor\s+authentication|enter\s+(?:your\s+)?(?:2fa|mfa|verification)\s+code/i,
-];
+const VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+
+const CHALLENGE_WIDGET_RE = /cf-turnstile|g-recaptcha|h-captcha|challenges\.cloudflare\.com|recaptcha\/api|hcaptcha\.com/i;
+const CHALLENGE_TITLE_RE = /just\s+a\s+moment|attention\s+required|verify\s+you\s+are\s+human|security\s+check/i;
+const CHALLENGE_HEADING_RE = /<h[1-3]\b[^>]*>[\s\S]*?(?:verify\s+you\s+are\s+human|checking\s+your\s+browser|complete\s+the\s+(?:security\s+)?captcha|two-factor\s+authentication)[\s\S]*?<\/h[1-3]>/i;
 
 function parseAttributes(attrStr) {
   const attrs = Object.create(null);
-  const re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  let m;
-  while ((m = re.exec(attrStr)) !== null) {
-    const key = m[1].toLowerCase();
-    const val = m[2] ?? m[3] ?? m[4] ?? '';
+  let i = 0;
+  const len = attrStr.length;
+  while (i < len) {
+    while (i < len && /\s/.test(attrStr[i])) i++;
+    if (i >= len || attrStr[i] === '/') break;
+    const nameStart = i;
+    while (i < len && !/[\s=/>]/.test(attrStr[i])) i++;
+    const key = attrStr.slice(nameStart, i).toLowerCase();
+    if (!key) { i++; continue; }
+    while (i < len && /\s/.test(attrStr[i])) i++;
+    let val = '';
+    if (attrStr[i] === '=') {
+      i++;
+      while (i < len && /\s/.test(attrStr[i])) i++;
+      if (attrStr[i] === '"' || attrStr[i] === "'") {
+        const quote = attrStr[i++];
+        const valStart = i;
+        while (i < len && attrStr[i] !== quote) i++;
+        val = attrStr.slice(valStart, i);
+        if (i < len && attrStr[i] === quote) i++;
+      } else {
+        const valStart = i;
+        while (i < len && !/[\s>]/.test(attrStr[i])) i++;
+        val = attrStr.slice(valStart, i);
+      }
+    }
     attrs[key] = decodeHtmlEntities(val);
   }
   return attrs;
+}
+
+/**
+ * Quote-aware HTML tag tokenizer that properly handles `>` inside quoted attribute values.
+ */
+function tokenizeHtmlTags(html) {
+  const tokens = [];
+  const len = html.length;
+  let i = 0;
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) break;
+    if (html.startsWith('<!--', lt)) {
+      const endComment = html.indexOf('-->', lt + 4);
+      i = endComment >= 0 ? endComment + 3 : len;
+      continue;
+    }
+    if (html[lt + 1] === '!' || html[lt + 1] === '?') {
+      const gt = html.indexOf('>', lt + 2);
+      i = gt >= 0 ? gt + 1 : len;
+      continue;
+    }
+    const isClose = html[lt + 1] === '/';
+    let pos = lt + (isClose ? 2 : 1);
+    const nameStart = pos;
+    while (pos < len && /[a-zA-Z0-9:-]/.test(html[pos])) pos++;
+    const tag = html.slice(nameStart, pos).toLowerCase();
+    if (!tag) {
+      i = lt + 1;
+      continue;
+    }
+    const attrStart = pos;
+    let quote = null;
+    while (pos < len) {
+      const ch = html[pos];
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      pos++;
+    }
+    if (pos >= len) break;
+    const rawAttr = html.slice(attrStart, pos).trim();
+    const selfClosing = !isClose && (rawAttr.endsWith('/') || VOID_TAGS.has(tag));
+    const cleanAttr = rawAttr.endsWith('/') ? rawAttr.slice(0, -1) : rawAttr;
+    tokens.push({
+      isClose,
+      tag,
+      selfClosing,
+      attrs: isClose ? null : parseAttributes(cleanAttr),
+      start: lt,
+      end: pos + 1,
+    });
+    i = pos + 1;
+  }
+  return tokens;
 }
 
 function inferRole(tag, attrs) {
@@ -67,24 +150,31 @@ function isHiddenByAttrs(attrs) {
   return false;
 }
 
-function detectBlockingModal(html) {
-  const modalMatch = /<(?:div|dialog|section)\b([^>]*\b(?:role\s*=\s*["']dialog["']|aria-modal\s*=\s*["']true["']|data-blocking-modal\s*=\s*["']true["'])[^>]*)>/i.exec(html);
-  if (!modalMatch) return null;
-  const attrs = parseAttributes(modalMatch[1] ?? '');
+function isBlockingModalElement(tag, attrs) {
   if (isHiddenByAttrs(attrs)) return null;
+  const isOpenDialog = tag === 'dialog' && 'open' in attrs;
+  const isAriaModal = attrs['aria-modal'] === 'true' || (attrs.role === 'dialog' && attrs['aria-modal'] !== 'false' && tag !== 'dialog');
+  if (!isOpenDialog && !isAriaModal) return null;
   return attrs['aria-label'] || attrs.id || 'blocking-modal';
 }
 
 export function detectHumanGate(rawHtml, url = '') {
-  const stripped = String(rawHtml).replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ');
-  for (const re of HUMAN_GATE_PATTERNS) {
-    if (re.test(stripped)) {
-      return {
-        detected: true,
-        reason: 'Page appears to present a human verification or interactive authentication gate. Use tabs.handoffHuman to surface this tab to the user.',
-        url,
-      };
-    }
+  const stripped = String(rawHtml)
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(stripped);
+  const title = titleMatch?.[1] ?? '';
+
+  if (
+    CHALLENGE_WIDGET_RE.test(stripped)
+    || CHALLENGE_TITLE_RE.test(title)
+    || CHALLENGE_HEADING_RE.test(stripped)
+  ) {
+    return {
+      detected: true,
+      reason: 'Page appears to present a human verification or interactive authentication gate. Use tabs.handoffHuman to surface this tab to the user.',
+      url,
+    };
   }
   return { detected: false, reason: null, url };
 }
@@ -94,9 +184,9 @@ export function detectHumanGate(rawHtml, url = '') {
  */
 export function buildAriaSnapshot(rawHtml, options = {}) {
   const url = options.url ?? '';
-  const maxNodes = options.maxNodes ?? 200;
+  const maxNodes = clampFiniteInt(options.maxNodes, 200, 1, 500, 'maxNodes');
   const includeHidden = Boolean(options.includeHidden);
-  const snapshotVersion = options.snapshotVersion ?? 1;
+  const snapshotVersion = clampFiniteInt(options.snapshotVersion, 1, 0, 1_000_000_000, 'snapshotVersion');
 
   const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(rawHtml);
   const title = titleMatch?.[1]
@@ -107,10 +197,8 @@ export function buildAriaSnapshot(rawHtml, options = {}) {
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<(script|style|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
 
-  const blockingModal = detectBlockingModal(stripped);
   const humanGate = detectHumanGate(stripped, url);
 
-  // Extract headings for landmark context
   const headings = [];
   stripped.replace(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl, inner) => {
     const text = sanitizeControlChars(decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' '))).replace(/\s+/g, ' ').trim();
@@ -118,62 +206,112 @@ export function buildAriaSnapshot(rawHtml, options = {}) {
     return '';
   });
 
-  // Extract interactive elements in document order without swallowing outer container tags (<html>, <body>, <main>, <div>)
-  const VOID_TAGS = new Set(['input', 'img', 'br', 'hr', 'meta', 'link', 'area', 'base', 'col', 'embed', 'param', 'source', 'track', 'wbr']);
+  const tokens = tokenizeHtmlTags(stripped);
+
+  // Pass 1: find active top-most blocking modal (if any)
+  let blockingModal = null;
+  for (const tok of tokens) {
+    if (!tok.isClose && tok.attrs) {
+      const m = isBlockingModalElement(tok.tag, tok.attrs);
+      if (m) blockingModal = m;
+    }
+  }
+
+  // Pass 2: walk tag tokens maintaining real DOM ancestry stack (hidden + active modal containment)
+  const stack = []; // { tag, hidden, modalLabel }
   const nodes = [];
-  const openTagRe = /<([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*?)\s*(\/?)>/gi;
-  let match;
-  while ((match = openTagRe.exec(stripped)) !== null && nodes.length < maxNodes) {
-    const tag = match[1].toLowerCase();
-    const attrStr = match[2] ?? '';
-    const selfClosing = match[3] === '/' || VOID_TAGS.has(tag);
-    const attrs = parseAttributes(attrStr);
-    const role = inferRole(tag, attrs);
-    const interactive = INTERACTIVE_TAGS.has(tag)
+  let hiddenDepth = 0;
+  let inBlockingModalDepth = 0;
+
+  for (let idx = 0; idx < tokens.length && nodes.length < maxNodes; idx++) {
+    const tok = tokens[idx];
+    if (tok.isClose) {
+      for (let s = stack.length - 1; s >= 0; s--) {
+        if (stack[s].tag === tok.tag) {
+          for (let k = stack.length - 1; k >= s; k--) {
+            const popped = stack.pop();
+            if (popped.hidden) hiddenDepth--;
+            if (popped.modalLabel) inBlockingModalDepth--;
+          }
+          break;
+        }
+      }
+      continue;
+    }
+
+    const attrs = tok.attrs;
+    const selfHidden = isHiddenByAttrs(attrs) || (tok.tag === 'dialog' && !('open' in attrs));
+    const modalLabel = isBlockingModalElement(tok.tag, attrs);
+    const effectiveHidden = hiddenDepth > 0 || selfHidden;
+    const insideModal = inBlockingModalDepth > 0 || Boolean(modalLabel);
+
+    if (!tok.selfClosing) {
+      stack.push({ tag: tok.tag, hidden: selfHidden, modalLabel });
+      if (selfHidden) hiddenDepth++;
+      if (modalLabel) inBlockingModalDepth++;
+    }
+
+    const role = inferRole(tok.tag, attrs);
+    const contentEditable = 'contenteditable' in attrs && attrs.contenteditable.toLowerCase() !== 'false';
+    const interactive = INTERACTIVE_TAGS.has(tok.tag)
       || INTERACTIVE_ROLES.has(role)
       || attrs.tabindex === '0'
-      || 'contenteditable' in attrs;
+      || contentEditable;
 
     if (!interactive) continue;
-    if (tag === 'a' && !attrs.href && !attrs.role) continue;
+    if (tok.tag === 'a' && !attrs.href && !attrs.role) continue;
+    if (effectiveHidden && !includeHidden) continue;
 
+    // Extract inner text up to matching close tag (bounded scan)
     let innerRaw = '';
-    if (!selfClosing) {
-      const closeRe = new RegExp(`</${tag}\\s*>`, 'i');
-      const rest = stripped.slice(openTagRe.lastIndex);
-      const closeMatch = closeRe.exec(rest);
-      if (closeMatch) {
-        innerRaw = rest.slice(0, closeMatch.index);
+    if (!tok.selfClosing) {
+      let depth = 1;
+      for (let j = idx + 1; j < tokens.length; j++) {
+        const nextTok = tokens[j];
+        if (nextTok.tag === tok.tag) {
+          if (!nextTok.isClose && !nextTok.selfClosing) depth++;
+          else if (nextTok.isClose) {
+            depth--;
+            if (depth === 0) {
+              innerRaw = stripped.slice(tok.end, nextTok.start);
+              break;
+            }
+          }
+        }
       }
     }
 
-    const hidden = isHiddenByAttrs(attrs);
-    if (hidden && !includeHidden) continue;
-
     const disabled = 'disabled' in attrs || attrs['aria-disabled'] === 'true';
     const obscuredBy = attrs['data-obscured-by']
-      || (blockingModal && !('data-in-modal' in attrs) ? blockingModal : null);
+      || (blockingModal && !insideModal ? blockingModal : null);
 
     const innerText = sanitizeControlChars(decodeHtmlEntities(innerRaw.replace(/<[^>]+>/g, ' '))).replace(/\s+/g, ' ').trim();
     const label = sanitizeControlChars(
       attrs['aria-label'] || innerText || attrs.placeholder || attrs.title || attrs.name || attrs.id || '',
     ).replace(/\s+/g, ' ').trim().slice(0, 120);
 
+    const inputType = tok.tag === 'input' ? (attrs.type ?? 'text').toLowerCase() : undefined;
+    const isPassword = inputType === 'password';
+    const safeValue = !isPassword && attrs.value !== undefined && tok.tag !== 'a'
+      ? attrs.value.slice(0, 120)
+      : undefined;
+
     const ref = `@e${nodes.length + 1}`;
     const node = {
       ref,
       role,
-      tag,
+      tag: tok.tag,
       label,
       ...(attrs.name ? { name: attrs.name } : {}),
-      ...(attrs.value !== undefined && tag !== 'a' ? { value: attrs.value.slice(0, 120) } : {}),
+      ...(safeValue !== undefined ? { value: safeValue } : {}),
+      ...(isPassword ? { redacted: true } : {}),
       ...(attrs.href ? { href: attrs.href.slice(0, 200) } : {}),
-      ...(attrs.type && tag === 'input' ? { inputType: attrs.type.toLowerCase() } : {}),
+      ...(inputType ? { inputType } : {}),
       checked: 'checked' in attrs || attrs['aria-checked'] === 'true',
       disabled,
-      hidden,
+      hidden: effectiveHidden,
       obscuredBy,
-      actionable: !hidden && !disabled && !obscuredBy,
+      actionable: !effectiveHidden && !disabled && !obscuredBy,
     };
     nodes.push(node);
   }
@@ -192,7 +330,8 @@ export function buildAriaSnapshot(rawHtml, options = {}) {
     if (n.hidden) flags.push('hidden');
     if (n.obscuredBy) flags.push(`obscured:${n.obscuredBy}`);
     if (n.checked) flags.push('checked');
-    if (n.value) flags.push(`val="${n.value}"`);
+    if (n.redacted) flags.push('password:redacted');
+    else if (n.value) flags.push(`val="${n.value}"`);
     if (n.href) flags.push(`href="${n.href}"`);
     const flagStr = flags.length > 0 ? ` [${flags.join(', ')}]` : '';
     lines.push(`${n.ref} ${n.role} "${n.label}"${flagStr}`);
@@ -214,18 +353,16 @@ export function buildAriaSnapshot(rawHtml, options = {}) {
 }
 
 /**
- * WeakMap-based element ref registry (mirrors in-browser WeakMap<Element, string>
- * + epoch invalidation so detached DOM nodes can never leak memory).
+ * WeakRef-backed element ref registry:
+ * Refs never strongly pin detached target objects; epoch reset clears all entries immediately.
  */
 export class EphemeralRefRegistry {
   #epoch = 0;
-  #refToTarget = new Map();
-  #targetToRef = new WeakMap();
+  #refToWeak = new Map();
 
   reset() {
     this.#epoch++;
-    this.#refToTarget.clear();
-    this.#targetToRef = new WeakMap();
+    this.#refToWeak.clear();
     return this.#epoch;
   }
 
@@ -234,23 +371,29 @@ export class EphemeralRefRegistry {
   }
 
   get size() {
-    return this.#refToTarget.size;
+    let alive = 0;
+    for (const [k, wr] of this.#refToWeak.entries()) {
+      if (wr.deref() !== undefined) alive++;
+      else this.#refToWeak.delete(k);
+    }
+    return alive;
   }
 
   bind(ref, targetObj) {
     if (!targetObj || typeof targetObj !== 'object') {
       throw new TypeError('Ref target must be an object/DOM node');
     }
-    this.#refToTarget.set(ref, targetObj);
-    this.#targetToRef.set(targetObj, ref);
+    this.#refToWeak.set(ref, new WeakRef(targetObj));
   }
 
   resolve(ref, expectedEpoch = undefined) {
     if (expectedEpoch !== undefined && expectedEpoch !== this.#epoch) {
       return { ok: false, stale: true, reason: `Stale snapshot epoch ${expectedEpoch}; current is ${this.#epoch}` };
     }
-    const target = this.#refToTarget.get(ref);
+    const wr = this.#refToWeak.get(ref);
+    const target = wr?.deref();
     if (!target) {
+      if (wr) this.#refToWeak.delete(ref);
       return { ok: false, stale: true, reason: `Unknown or expired element ref ${ref}` };
     }
     return { ok: true, target };

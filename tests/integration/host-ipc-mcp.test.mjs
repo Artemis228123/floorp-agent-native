@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import http from 'node:http';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { startWorkbenchServer } from '../../bin/cli.mjs';
 import { FloorpNativeRuntime } from '../../host/browser-simulator.mjs';
 import { defaultIpcEndpoint, sendIpcRequest, startIpcDaemon } from '../../host/ipc-server.mjs';
@@ -8,65 +12,93 @@ import { createMcpHandler } from '../../host/mcp-server.mjs';
 import { attachNativeMessagingStreams, encodeNativeMessage, NativeMessageDecoder } from '../../host/native-messaging.mjs';
 import { createRequest, ERROR_CODES, METHODS } from '../../protocol/schema.mjs';
 
-test('End-to-end IPC daemon, Native Messaging bridge, MCP tools, containers, cookies, prefs, addons, HAR, and human handoff', async (t) => {
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+function rawHttp(port, { method = 'GET', reqPath = '/', headers = {}, body = null }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers }, (res) => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+test('End-to-end IPC daemon (with authToken), Native Messaging bridge, MCP 2.0 compliance, containers, cookies, prefs, addons, HAR, human handoff, Workbench auth, and doctor CLI', async (t) => {
   const runtime = new FloorpNativeRuntime();
   const endpoint = defaultIpcEndpoint(`test-${process.pid}-${Date.now()}`);
-  const daemon = await startIpcDaemon(runtime, { endpoint });
+  const ipcToken = 'test-ipc-secret-token-1234';
+  const daemon = await startIpcDaemon(runtime, { endpoint, authToken: ipcToken });
   t.after(() => daemon.close());
 
+  const rpc = (id, method, params) => sendIpcRequest(endpoint, createRequest(id, method, params), { authToken: ipcToken });
+
+  // 0. IPC daemon rejects unauthenticated calls when authToken is configured
+  const unauthIpc = await sendIpcRequest(endpoint, createRequest(99, METHODS.HEALTH));
+  assert.equal(unauthIpc.error.code, ERROR_CODES.AUTH_REQUIRED);
+
   // 1. Named Pipe / Unix Socket IPC health & native container/cookie isolation
-  const health = await sendIpcRequest(endpoint, createRequest(1, METHODS.HEALTH));
+  const health = await rpc(1, METHODS.HEALTH);
   assert.equal(health.result.ok, true);
   assert.equal(health.result.devToolsAttached, false);
   assert.equal(health.result.cdpAttached, false);
 
-  const container = await sendIpcRequest(endpoint, createRequest(2, METHODS.CONTAINERS_CREATE, {
+  const container = await rpc(2, METHODS.CONTAINERS_CREATE, {
     name: 'Research Isolated', color: 'purple', icon: 'fence',
-  }));
+  });
   const storeId = container.result.cookieStoreId;
   assert.match(storeId, /^firefox-container-/);
 
-  await sendIpcRequest(endpoint, createRequest(3, METHODS.COOKIES_SET, {
+  await rpc(3, METHODS.COOKIES_SET, {
     name: 'research_tok', value: 'isolated-val-1', domain: 'docs.example.test', cookieStoreId: storeId,
-  }));
-  const scopedCookies = await sendIpcRequest(endpoint, createRequest(4, METHODS.COOKIES_LIST, { cookieStoreId: storeId }));
+  });
+  const scopedCookies = await rpc(4, METHODS.COOKIES_LIST, { cookieStoreId: storeId });
   assert.equal(scopedCookies.result.length, 1);
   assert.equal(scopedCookies.result[0].name, 'research_tok');
-  const defaultCookies = await sendIpcRequest(endpoint, createRequest(5, METHODS.COOKIES_LIST, { cookieStoreId: 'firefox-default' }));
+  const defaultCookies = await rpc(5, METHODS.COOKIES_LIST, { cookieStoreId: 'firefox-default' });
   assert.equal(defaultCookies.result.length, 0, 'container cookies must not bleed into default store');
 
-  // 2. Native prefs snapshot/set/restore & addon lifecycle
-  const snap = await sendIpcRequest(endpoint, createRequest(6, METHODS.PREFS_SNAPSHOT, { prefix: 'floorp.' }));
-  await sendIpcRequest(endpoint, createRequest(7, METHODS.PREFS_SET, { name: 'floorp.agent.tokenMode', value: 'diff' }));
-  assert.equal((await sendIpcRequest(endpoint, createRequest(8, METHODS.PREFS_GET, { name: 'floorp.agent.tokenMode' }))).result.value, 'diff');
-  await sendIpcRequest(endpoint, createRequest(9, METHODS.PREFS_RESTORE, { snapshotId: snap.result.snapshotId }));
-  assert.equal((await sendIpcRequest(endpoint, createRequest(10, METHODS.PREFS_GET, { name: 'floorp.agent.tokenMode' }))).result.value, 'read');
+  // 2. Native prefs snapshot/set/restore + monotonic snapshot IDs across >20 snapshots
+  const snap = await rpc(6, METHODS.PREFS_SNAPSHOT, { prefix: 'floorp.' });
+  await rpc(7, METHODS.PREFS_SET, { name: 'floorp.agent.tokenMode', value: 'diff' });
+  assert.equal((await rpc(8, METHODS.PREFS_GET, { name: 'floorp.agent.tokenMode' })).result.value, 'diff');
+  await rpc(9, METHODS.PREFS_RESTORE, { snapshotId: snap.result.snapshotId });
+  assert.equal((await rpc(10, METHODS.PREFS_GET, { name: 'floorp.agent.tokenMode' })).result.value, 'read');
 
-  const installed = await sendIpcRequest(endpoint, createRequest(11, METHODS.ADDONS_INSTALL, {
+  const seenSnapIds = new Set();
+  for (let i = 0; i < 25; i++) {
+    const s = await rpc(200 + i, METHODS.PREFS_SNAPSHOT, { prefix: 'floorp.' });
+    assert.equal(seenSnapIds.has(s.result.snapshotId), false, 'snapshot IDs must never collide after cap eviction');
+    seenSnapIds.add(s.result.snapshotId);
+  }
+
+  const installed = await rpc(11, METHODS.ADDONS_INSTALL, {
     id: 'helper@example.local', name: 'Helper', filePath: 'helper.xpi', temporary: true,
-  }));
+  });
   assert.equal(installed.result.enabled, true);
-  await sendIpcRequest(endpoint, createRequest(12, METHODS.ADDONS_SET_ENABLED, { addonId: 'helper@example.local', enabled: false }));
-  const addons = await sendIpcRequest(endpoint, createRequest(13, METHODS.ADDONS_LIST));
+  await rpc(12, METHODS.ADDONS_SET_ENABLED, { addonId: 'helper@example.local', enabled: false });
+  const addons = await rpc(13, METHODS.ADDONS_LIST);
   assert.equal(addons.result.find(a => a.id === 'helper@example.local').enabled, false);
 
   // 3. Focus-free background tab, fail-fast obscured click, and human-gate handoff
-  const bgTab = await sendIpcRequest(endpoint, createRequest(14, METHODS.TABS_OPEN, {
+  const bgTab = await rpc(14, METHODS.TABS_OPEN, {
     url: 'https://portal.example.test/auth',
     cookieStoreId: storeId,
-    html: '<html><head><title>Check</title></head><body><main><h1>Verify you are human</h1><button aria-label="Blocked" data-obscured-by="overlay">Blocked</button></main></body></html>',
-  }));
+    html: '<html><head><title>Check</title></head><body><main><h1>Verify you are human</h1><div class="cf-turnstile"></div><button aria-label="Blocked" data-obscured-by="overlay">Blocked</button></main></body></html>',
+  });
   assert.equal(bgTab.result.backgroundMode, true);
-  const pageSnap = await sendIpcRequest(endpoint, createRequest(15, METHODS.PAGE_SNAPSHOT, { tabId: bgTab.result.tabId }));
-  const obscuredAct = await sendIpcRequest(endpoint, createRequest(16, METHODS.PAGE_ACT, {
+  const pageSnap = await rpc(15, METHODS.PAGE_SNAPSHOT, { tabId: bgTab.result.tabId });
+  const obscuredAct = await rpc(16, METHODS.PAGE_ACT, {
     tabId: bgTab.result.tabId, ref: pageSnap.result.nodes[0].ref, action: 'click',
-  }));
+  });
   assert.equal(obscuredAct.error.code, ERROR_CODES.ELEMENT_OBSCURED);
 
-  // Embedded agent runner detects human gate and triggers visible handoff rather than bypassing
-  const agentRun = await sendIpcRequest(endpoint, createRequest(17, METHODS.AGENT_RUN, {
+  const agentRun = await rpc(17, METHODS.AGENT_RUN, {
     tabId: bgTab.result.tabId, prompt: 'Continue past portal page', viewMode: 'read',
-  }));
+  });
   assert.equal(agentRun.result.status, 'awaiting_human');
   assert.equal(agentRun.result.handoffTriggered, true);
 
@@ -83,20 +115,71 @@ test('End-to-end IPC daemon, Native Messaging bridge, MCP tools, containers, coo
   assert.equal(nmReply.id, 18);
   assert.ok(nmReply.result.maxTotalBytes > 0);
 
-  // 5. MCP JSON-RPC handler & Workbench HTTP API
+  // 5. MCP JSON-RPC 2.0 compliance (notifications silent, ping, tools/list, tools/call, invalid op rejected)
   const mcp = createMcpHandler(runtime);
+  assert.equal(await mcp({ jsonrpc: '2.0', method: 'notifications/initialized' }), undefined, 'JSON-RPC 2.0 notifications must not emit a response');
+  assert.deepEqual((await mcp({ jsonrpc: '2.0', id: 'p1', method: 'ping' })).result, {});
   const tools = await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
-  assert.ok(tools.result.tools.length >= 12);
+  assert.ok(tools.result.tools.length >= 13);
+  const badOp = await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'browser_har', arguments: { op: 'bogus' } } });
+  assert.equal(badOp.error.code, ERROR_CODES.INVALID_PARAMS);
   const harCall = await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'browser_har', arguments: { op: 'export', scrubSecrets: true } } });
   const parsedHar = JSON.parse(harCall.result.content[0].text);
   assert.equal(parsedHar.log.version, '1.2');
 
+  // 6. Hardened Workbench HTTP API: auth on GET /api/state, non-mutating snapshotEpoch, multi-byte token safety, HTTP 413, empty-tabs 200
   const wb = await startWorkbenchServer(runtime, 0);
   t.after(() => new Promise(r => wb.server.close(r)));
-  const stateRes = await fetch(`${wb.url}/api/state`);
+
+  const unauthState = await fetch(`${wb.url}/api/state`);
+  assert.equal(unauthState.status, 401, 'GET /api/state must require X-Agent-Token');
+
+  // Multi-byte UTF-8 token of same char length (48 chars = 96 UTF-8 bytes) must return 401 without crashing timingSafeEqual
+  const utf8TokenRes = await rawHttp(wb.port, {
+    method: 'GET',
+    reqPath: '/api/state',
+    headers: { Host: `127.0.0.1:${wb.port}`, 'X-Agent-Token': 'é'.repeat(48) },
+  });
+  assert.equal(utf8TokenRes.status, 401);
+
+  const tabsBefore = (await rpc(301, METHODS.TABS_LIST)).result;
+  const epochBefore = tabsBefore.find(x => x.tabId === 1).snapshotEpoch;
+  const stateRes = await fetch(`${wb.url}/api/state`, { headers: { 'X-Agent-Token': wb.sessionToken } });
   assert.equal(stateRes.status, 200);
+  assert.equal(stateRes.headers.get('x-content-type-options'), 'nosniff');
   const stateJson = await stateRes.json();
   assert.ok(stateJson.readView.savings.reductionPercent > 50);
+  assert.ok(stateJson.actView.nodes.length > 0);
+  const tabsAfter = (await rpc(302, METHODS.TABS_LIST)).result;
+  assert.equal(tabsAfter.find(x => x.tabId === 1).snapshotEpoch, epochBefore, 'GET /api/state must be non-mutating and preserve active ref epochs');
+
+  // HTTP 413 when POST /api/rpc exceeds 1 MiB
+  const hugeBody = 'a'.repeat(1_100_000);
+  const tooLarge = await rawHttp(wb.port, {
+    method: 'POST',
+    reqPath: '/api/rpc',
+    headers: {
+      Host: `127.0.0.1:${wb.port}`,
+      'Content-Type': 'application/json',
+      'X-Agent-Token': wb.sessionToken,
+    },
+    body: hugeBody,
+  });
+  assert.equal(tooLarge.status, 413);
+
+  // Empty-tabs GET /api/state degrades cleanly to 200 (not 500)
+  for (const tab of tabsAfter) {
+    await rpc(400 + tab.tabId, METHODS.TABS_CLOSE, { tabId: tab.tabId });
+  }
+  const emptyState = await fetch(`${wb.url}/api/state`, { headers: { 'X-Agent-Token': wb.sessionToken } });
+  assert.equal(emptyState.status, 200);
+  assert.equal((await emptyState.json()).tabs.length, 0);
+
+  // 7. Doctor CLI self-check succeeds cleanly
+  const doctorOut = execFileSync(process.execPath, [path.join(ROOT, 'bin', 'cli.mjs'), 'doctor', '--json'], { encoding: 'utf8' });
+  const doctor = JSON.parse(doctorOut);
+  assert.equal(doctor.ok, true);
+  assert.ok(Array.isArray(doctor.checks) && doctor.checks.length >= 4);
 
   assert.equal(daemon.getActiveClientCount(), 0, 'all closed IPC sockets must be cleaned up');
 });
