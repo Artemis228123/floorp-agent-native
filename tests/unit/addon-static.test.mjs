@@ -58,6 +58,9 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(childActor, /didDestroy\(\)/, 'child actor must clean up on didDestroy');
   assert.match(childActor, /AbortController/, 'child actor must manage listener lifecycle via AbortController');
   assert.match(childActor, /shadowRoot/, 'child actor must support bounded open shadow DOM traversal');
+  assert.match(childActor, /AgentNative:WaitFor/, 'child actor must support event-driven AgentNative:WaitFor');
+  assert.match(childActor, /MutationObserver/, 'child actor waitFor must use MutationObserver with disconnect cleanup');
+  assert.match(childActor, /observer\.disconnect\(\)/, 'child actor waitFor must disconnect MutationObserver on finish/abort');
 
   const bgSource = readFileSync(path.join(ROOT, 'addon', 'background.js'), 'utf8');
   assert.match(bgSource, /onHeadersReceived\.addListener/, 'background.js must attach StreamFilter in onHeadersReceived for non-3xx textual bodies');

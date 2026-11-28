@@ -75,7 +75,8 @@
 
         <div class="filter-row">
           <input id="node-search" type="search" placeholder="Filter @eN refs, labels, or roles..." aria-label="Filter snapshot lines">
-          <button id="run-agent-btn" type="button" class="btn btn-primary">Run Embedded Agent on Tab</button>
+          <button id="run-agent-btn" type="button" class="btn btn-primary">Run Embedded Agent</button>
+          <button id="heal-demo-btn" type="button" class="btn btn-secondary">Test Self-Healing Routine</button>
           <button id="handoff-btn" type="button" class="btn btn-secondary">Test Human Handoff</button>
         </div>
 
@@ -89,6 +90,7 @@
           <h2>Native Gecko Inspector</h2>
           <select id="inspector-tab" aria-label="Inspector domain">
             <option value="containers">Containers &amp; Cookies</option>
+            <option value="routines">Routines &amp; Self-Healing</option>
             <option value="har">Bounded HAR 1.2</option>
             <option value="prefs">about:config Prefs</option>
             <option value="addons">Extensions (AddonManager)</option>

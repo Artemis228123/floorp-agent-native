@@ -27,6 +27,7 @@ const ACTION_ERROR_CODES = {
   STALE_REF: -32012,
   ELEMENT_OBSCURED: -32011,
   ELEMENT_NOT_ACTIONABLE: -32010,
+  WAIT_TIMEOUT: -32013,
   INVALID_ACTION: -32602,
 };
 
@@ -743,6 +744,16 @@ async function handleRpc(req) {
           return { jsonrpc: '2.0', id, error: { code, message: actRes.error ?? 'Action failed', data: { code: actRes.code } } };
         }
         result = actRes;
+        break;
+      }
+      case 'page.waitFor': {
+        tabLastActivity.set(params.tabId, Date.now());
+        const waitRes = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:WaitFor', params);
+        if (waitRes && waitRes.ok === false) {
+          const code = ACTION_ERROR_CODES[waitRes.code] ?? -32013;
+          return { jsonrpc: '2.0', id, error: { code, message: waitRes.error ?? 'Wait condition timed out', data: { code: waitRes.code, elapsedMs: waitRes.elapsedMs } } };
+        }
+        result = waitRes;
         break;
       }
       case 'containers.list':

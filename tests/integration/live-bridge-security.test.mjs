@@ -156,6 +156,25 @@ test('LiveNativeMessagingBridge enforces least-privilege defaults, container sco
   }));
   assert.equal(outsideSessionAddon.error.code, ERROR_CODES.PERMISSION_DENIED);
 
+  // LiveNativeMessagingBridge executes compiled zero-LLM routines over live Native Messaging pipes AND respects container scope!
+  const liveRoutineSaved = await scopedBridge.invoke(METHODS.ROUTINES_SAVE, {
+    id: 'live-bridge-routine',
+    name: 'Live Bridge Routine',
+    urlPattern: 'https://ops.example.test/orders',
+    cookieStoreId: 'firefox-container-1',
+    steps: [
+      { id: 's1', kind: 'act', action: 'click', anchor: { role: 'button', tag: 'button', label: 'Replay selected', labelTokens: ['replay', 'selected'], name: '', hrefPath: '', inputType: '', headings: [], neighbors: [], destructive: false, isPassword: false } },
+    ],
+  });
+  const liveRoutineRes = await scopedBridge.invoke(METHODS.ROUTINES_RUN, { routineId: liveRoutineSaved.id, tabId: 1 });
+  assert.equal(liveRoutineRes.status, 'completed');
+  assert.equal(liveRoutineRes.llmHealCalls, 0);
+  const crossContainerRoutineRun = await scopedBridge.handleJsonRpc(createRequest(55, METHODS.ROUTINES_RUN, {
+    routineId: liveRoutineSaved.id,
+    tabId: c2Tab.tabId,
+  }));
+  assert.equal(crossContainerRoutineRun.error.code, ERROR_CODES.PERMISSION_DENIED, 'routine run must not bypass container scope on target tabId');
+
   const scopedTabs = await scopedBridge.invoke(METHODS.TABS_LIST);
   assert.ok(scopedTabs.every(tab => tab.cookieStoreId === 'firefox-container-1'));
 

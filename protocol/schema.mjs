@@ -3,7 +3,7 @@
  * Pure Node.js v24 ESM (zero external dependencies).
  */
 
-export const PROTOCOL_VERSION = '1.2.0';
+export const PROTOCOL_VERSION = '1.3.0';
 export const MAX_NATIVE_MESSAGE_BYTES = 1024 * 1024; // Firefox Native Messaging hard limit (1 MiB)
 export const MAX_NATIVE_REPLY_BYTES = 850 * 1024; // Safe ceiling below 1 MiB for serialized replies/HAR pages
 export const MAX_IPC_LINE_BYTES = 2 * 1024 * 1024;
@@ -23,13 +23,14 @@ export const METHODS = Object.freeze({
   TABS_NAVIGATE: 'tabs.navigate',
   TABS_HANDOFF_HUMAN: 'tabs.handoffHuman',
 
-  // Token-Compact Page Views & Fail-Fast Actions
+  // Token-Compact Page Views, Event-Driven Waits, & Fail-Fast Actions
   PAGE_READ: 'page.read',
   PAGE_SNAPSHOT: 'page.snapshot',
   PAGE_PEEK_SNAPSHOT: 'page.peekSnapshot',
   PAGE_DIFF: 'page.diff',
   PAGE_RAW_HTML: 'page.rawHtml',
   PAGE_ACT: 'page.act',
+  PAGE_WAIT_FOR: 'page.waitFor',
 
   // Native Firefox/Floorp State (zero DevTools / zero CDP)
   CONTAINERS_LIST: 'containers.list',
@@ -60,6 +61,19 @@ export const METHODS = Object.freeze({
   AGENT_RUN: 'agent.run',
   AGENT_STATUS: 'agent.status',
   AGENT_CANCEL: 'agent.cancel',
+
+  // Procedural Routine Compilation, Auto-Pattern Mining, 3-Tier Self-Healing, & Site Memory
+  ROUTINES_RECORD_START: 'routines.recordStart',
+  ROUTINES_RECORD_STOP: 'routines.recordStop',
+  ROUTINES_SUGGEST: 'routines.suggest',
+  ROUTINES_LIST: 'routines.list',
+  ROUTINES_GET: 'routines.get',
+  ROUTINES_SAVE: 'routines.save',
+  ROUTINES_DELETE: 'routines.delete',
+  ROUTINES_RUN: 'routines.run',
+  ROUTINES_RESUME: 'routines.resume',
+  ROUTINES_ROLLBACK: 'routines.rollback',
+  ROUTINES_SITE_MEMORY: 'routines.siteMemory',
 });
 
 export const VALID_METHOD_SET = new Set(Object.values(METHODS));
@@ -75,11 +89,15 @@ export const ERROR_CODES = Object.freeze({
   ELEMENT_NOT_ACTIONABLE: -32010,
   ELEMENT_OBSCURED: -32011,
   STALE_REF: -32012,
+  WAIT_TIMEOUT: -32013,
   HUMAN_GATE_REQUIRED: -32020,
   MEMORY_LIMIT_EXCEEDED: -32030,
   MESSAGE_TOO_LARGE: -32040,
   BRIDGE_DISCONNECTED: -32050,
   BRIDGE_TIMEOUT: -32051,
+  ROUTINE_STEP_FAILED: -32060,
+  ROUTINE_AMBIGUOUS_HEAL: -32061,
+  ROUTINE_DESTRUCTIVE_BLOCKED: -32062,
 });
 
 /**

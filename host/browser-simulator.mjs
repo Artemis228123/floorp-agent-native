@@ -26,6 +26,8 @@ import {
 import { buildAriaSnapshot, EphemeralRefRegistry } from '../snapshot-engine/aria-tree.mjs';
 import { diffAriaSnapshots } from '../snapshot-engine/diff-engine.mjs';
 import { extractReadableMarkdown } from '../snapshot-engine/readability.mjs';
+import { createSemanticAnchor } from '../routines/anchor.mjs';
+import { ROUTINE_METHODS, RoutineEngine } from '../routines/index.mjs';
 import { EmbeddedAgentRunner } from './agent-runner.mjs';
 
 const DEFAULT_DEMO_HTML = `<!doctype html>
@@ -114,6 +116,7 @@ export class FloorpNativeRuntime {
   #policy;
   #har;
   #agentRunner;
+  #routineEngine;
   #nextTabId = 1;
   #nextWindowId = 1;
   #nextContainerIdx = 1;
@@ -132,8 +135,16 @@ export class FloorpNativeRuntime {
     this.#har = new BoundedHarRingBuffer(options.harOptions);
     this.#maxActiveTabs = clampFiniteInt(options.maxActiveTabs, 16, 2, 256, 'maxActiveTabs');
     this.#agentRunner = new EmbeddedAgentRunner(
-      (method, params) => this.invoke(method, params),
+      (method, params) => this.#dispatchPolicyChecked(method, params),
       { maxHistory: options.maxAgentHistory ?? 100, planner: options.planner },
+    );
+    this.#routineEngine = new RoutineEngine(
+      (method, params) => this.#dispatchPolicyChecked(method, params),
+      {
+        routinesFile: options.routinesFile,
+        healer: options.healer,
+        maxRoutines: options.maxRoutines,
+      },
     );
 
     this.#containers.set('firefox-default', { cookieStoreId: 'firefox-default', name: 'Default', color: 'toolbar', icon: 'circle' });
@@ -166,6 +177,28 @@ export class FloorpNativeRuntime {
       const initialSnap = buildAriaSnapshot(tab.html, { url: tab.url, snapshotVersion: tab.refs.reset() });
       for (const node of initialSnap.nodes) tab.refs.bind(node.ref, node);
       tab.lastSnapshot = initialSnap;
+      this.#routineEngine.observePage({ url: tab.url, viewMode: 'act', humanGate: initialSnap.humanGate, snapshot: initialSnap });
+
+      // Seed one compiled demo routine on the Ops Portal so users can immediately inspect & test self-healing
+      const selectNode = initialSnap.nodes.find(n => n.name === 'status');
+      const dryRunNode = initialSnap.nodes.find(n => n.name === 'dryrun');
+      const replayNode = initialSnap.nodes.find(n => n.label === 'Replay selected');
+      if (selectNode && dryRunNode && replayNode) {
+        this.#routineEngine.store.save({
+          id: 'replay-failed-webhooks',
+          name: 'Replay Failed Checkout Webhooks (Dry Run)',
+          description: 'Zero-LLM compiled workflow: filter by status, enable dry-run guard, trigger replay, and capture scrubbed HAR.',
+          urlPattern: 'https://ops.example.test/orders',
+          cookieStoreId: 'firefox-container-1',
+          steps: [
+            { id: 's1', kind: 'act', action: 'select', valueParam: 'status', defaultValue: 'failed', anchor: createSemanticAnchor(selectNode, initialSnap) },
+            { id: 's2', kind: 'act', action: 'check', anchor: createSemanticAnchor(dryRunNode, initialSnap) },
+            { id: 's3', kind: 'act', action: 'click', anchor: createSemanticAnchor(replayNode, initialSnap) },
+            { id: 's4', kind: 'harExport', scrubSecrets: true, outputKey: 'har' },
+          ],
+        }, { skipPersist: true, reason: 'demo-seed' });
+        this.#routineEngine.siteMemory.linkRoutine('https://ops.example.test/orders', 'replay-failed-webhooks');
+      }
       this.#cookies.set('firefox-container-1|ops.example.test|/|session_scope', {
         name: 'session_scope',
         value: 'container-isolated-001',
@@ -261,6 +294,16 @@ export class FloorpNativeRuntime {
     return `${storeId}|${domain}|${pathName}|${name}`;
   }
 
+  async #dispatchPolicyChecked(method, params = {}) {
+    const perm = this.#policy.canInvoke(method, params);
+    if (!perm.allowed) {
+      const err = new Error(perm.reason);
+      err.rpcCode = perm.code ?? ERROR_CODES.PERMISSION_DENIED;
+      throw err;
+    }
+    return this.invoke(method, perm.normalizedParams ?? params);
+  }
+
   async handleJsonRpc(rawMsg) {
     const check = validateIncomingRequest(rawMsg);
     if (!check.ok) {
@@ -316,6 +359,7 @@ export class FloorpNativeRuntime {
           activeRefCount,
           har: this.#har.stats(),
           agentRunner: this.#agentRunner.stats(),
+          routines: this.#routineEngine.stats(),
         };
       }
 
@@ -418,6 +462,12 @@ export class FloorpNativeRuntime {
             responseBody: tab.html,
           });
         }
+        this.#routineEngine.observeAction({
+          kind: 'navigate',
+          tabId: tab.tabId,
+          cookieStoreId: tab.cookieStoreId,
+          url: tab.url,
+        });
         return { tabId: tab.tabId, url: tab.url, refEpoch: tab.refs.epoch };
       }
 
@@ -476,6 +526,7 @@ export class FloorpNativeRuntime {
           tab.refs.bind(node.ref, node);
         }
         tab.lastSnapshot = snap;
+        this.#routineEngine.observePage({ url: tab.url, viewMode: 'act', humanGate: snap.humanGate, snapshot: snap });
         return { tabId: tab.tabId, ...snap };
       }
 
@@ -543,6 +594,7 @@ export class FloorpNativeRuntime {
         if (action === 'scroll') {
           const delta = clampFiniteInt(params.deltaY, 480, -20_000, 20_000, 'deltaY');
           tab.scrollY = Math.max(0, tab.scrollY + delta);
+          this.#routineEngine.observeAction({ kind: 'act', action: 'scroll', deltaY: delta, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, url: tab.url });
           return { ok: true, tabId: tab.tabId, action: 'scroll', scrollY: tab.scrollY };
         }
         const resolved = tab.refs.resolve(params.ref, params.expectedVersion);
@@ -564,11 +616,23 @@ export class FloorpNativeRuntime {
           err.rpcData = { ref: node.ref, disabled: node.disabled, hidden: node.hidden };
           throw err;
         }
+        const observeAct = (extra = {}) => this.#routineEngine.observeAction({
+          kind: 'act',
+          action,
+          tabId: tab.tabId,
+          cookieStoreId: tab.cookieStoreId,
+          url: tab.url,
+          node,
+          snapshot: tab.lastSnapshot,
+          ...extra,
+        });
         if (action === 'fill') {
           if (node.redacted || node.inputType === 'password') {
+            observeAct({ redacted: true });
             return { ok: true, tabId: tab.tabId, ref: node.ref, action, redacted: true };
           }
           node.value = String(params.value ?? '');
+          observeAct({ value: node.value });
           return { ok: true, tabId: tab.tabId, ref: node.ref, action, value: node.value };
         }
         if (action === 'select') {
@@ -578,19 +642,70 @@ export class FloorpNativeRuntime {
             throw err;
           }
           node.value = String(params.value ?? '');
+          observeAct({ value: node.value });
           return { ok: true, tabId: tab.tabId, ref: node.ref, action, value: node.value };
         }
         if (action === 'check' || action === 'uncheck') {
           node.checked = action === 'check';
+          observeAct();
           return { ok: true, tabId: tab.tabId, ref: node.ref, action, checked: node.checked };
         }
         if (action === 'pressKey') {
-          return { ok: true, tabId: tab.tabId, ref: node.ref, action, key: String(params.key ?? 'Enter') };
+          const key = String(params.key ?? 'Enter');
+          observeAct({ key });
+          return { ok: true, tabId: tab.tabId, ref: node.ref, action, key };
         }
         if (action === 'click') {
+          observeAct();
           return { ok: true, tabId: tab.tabId, ref: node.ref, action, label: node.label };
         }
         throw new Error(`Unsupported page.act action: ${action}`);
+      }
+
+      case METHODS.PAGE_WAIT_FOR: {
+        const tab = this.#getTab(params.tabId);
+        const timeoutMs = clampFiniteInt(params.timeoutMs, 5000, 50, 30_000, 'timeoutMs');
+        const urlContains = params.urlContains ? String(params.urlContains) : '';
+        const textContains = params.textContains ? String(params.textContains).toLowerCase() : '';
+        const roleFilter = params.role ? String(params.role).toLowerCase() : '';
+        const labelContains = params.labelContains ? String(params.labelContains).toLowerCase() : '';
+
+        const matchesNow = () => {
+          if (urlContains && !String(tab.url ?? '').includes(urlContains)) return false;
+          if (textContains) {
+            const md = extractReadableMarkdown(tab.html, { url: tab.url, maxChars: 32_000 }).markdown.toLowerCase();
+            if (!md.includes(textContains)) return false;
+          }
+          if (roleFilter || labelContains) {
+            const snap = buildAriaSnapshot(tab.html, { url: tab.url, snapshotVersion: tab.refs.epoch });
+            const found = snap.nodes.some(n =>
+              n.actionable !== false
+              && !n.hidden
+              && !n.disabled
+              && !n.obscuredBy
+              && (!roleFilter || n.role === roleFilter)
+              && (!labelContains || String(n.label ?? '').toLowerCase().includes(labelContains)),
+            );
+            if (!found) return false;
+          }
+          return true;
+        };
+
+        const start = Date.now();
+        if (matchesNow()) {
+          return { ok: true, matched: true, elapsedMs: 0, tabId: tab.tabId, url: tab.url };
+        }
+        // Bounded poll for async simulator HTML updates
+        const deadline = start + Math.min(timeoutMs, 2000);
+        while (Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 25));
+          if (matchesNow()) {
+            return { ok: true, matched: true, elapsedMs: Date.now() - start, tabId: tab.tabId, url: tab.url };
+          }
+        }
+        const err = new Error(`Timed out after ${Date.now() - start}ms waiting for page condition on tab ${tab.tabId}`);
+        err.rpcCode = ERROR_CODES.WAIT_TIMEOUT;
+        throw err;
       }
 
       case METHODS.CONTAINERS_LIST:
@@ -843,6 +958,9 @@ export class FloorpNativeRuntime {
         return this.#agentRunner.cancel(params.runId);
 
       default:
+        if (ROUTINE_METHODS.has(method)) {
+          return this.#routineEngine.invoke(method, params, allowedContainers);
+        }
         throw new Error(`Unsupported method: ${method}`);
     }
   }

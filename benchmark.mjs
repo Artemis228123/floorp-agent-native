@@ -76,6 +76,23 @@ for (let i = 0; i < TOTAL_CYCLES; i++) {
 }
 
 const elapsedMs = Number((performance.now() - t0).toFixed(2));
+
+// Also verify zero-LLM routine replay + Tier-1 deterministic self-healing on a mutated DOM
+const healRuntime = new FloorpNativeRuntime({ seedDemo: true });
+const mutatedTab = await healRuntime.invoke(METHODS.TABS_OPEN, {
+  url: 'https://ops.example.test/orders',
+  cookieStoreId: 'firefox-container-1',
+  html: `<!doctype html><html><head><title>Ops Portal v2</title></head><body><button>Dismiss banner</button><main><h1>Pending Orders</h1><select name="status" aria-label="Webhook status"><option value="all">All</option><option value="failed">Failed</option></select><input type="checkbox" name="dryrun" aria-label="Dry run mode"><button type="button" aria-label="Retry selected webhooks">Retry selected webhooks</button></main></body></html>`,
+});
+const healRun = await healRuntime.invoke(METHODS.ROUTINES_RUN, {
+  routineId: 'replay-failed-webhooks',
+  tabId: mutatedTab.tabId,
+  args: { status: 'failed' },
+  autoHeal: true,
+  autoPatch: true,
+});
+await healRuntime.invoke(METHODS.TABS_CLOSE, { tabId: mutatedTab.tabId });
+
 const stats = await runtime.invoke(METHODS.MEMORY_STATS);
 const heapEnd = stats.heapUsedBytes;
 
@@ -91,7 +108,10 @@ const invariantsOk =
   && stats.har.currentEntries <= HAR_MAX_ENTRIES
   && stats.har.currentBytes <= HAR_MAX_BYTES
   && readTokenReductionPercent >= 85
-  && actTokenReductionPercent >= 85;
+  && actTokenReductionPercent >= 85
+  && healRun.status === 'completed'
+  && healRun.llmHealCalls === 0
+  && healRun.healsApplied.length >= 1;
 
 const result = {
   mode: 'offline-simulator-benchmark',
@@ -101,6 +121,8 @@ const result = {
   readTokenReductionPercent,
   actTokenReductionPercent,
   diffReductionVsActPercent,
+  routineZeroLlmSelfHeals: healRun.healsApplied.length,
+  routineTokensSavedEstimate: healRun.tokensSavedEstimate,
   harCurrentEntries: stats.har.currentEntries,
   harCurrentBytes: stats.har.currentBytes,
   harMaxTotalBytes: HAR_MAX_BYTES,

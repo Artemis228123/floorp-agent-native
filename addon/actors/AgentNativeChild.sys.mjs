@@ -142,6 +142,8 @@ export class AgentNativeChild extends JSWindowActorChild {
         return this.#extractBoundedRawHtml(message.data ?? {});
       case 'AgentNative:Act':
         return this.#performAction(message.data ?? {});
+      case 'AgentNative:WaitFor':
+        return this.#waitForCondition(message.data ?? {});
       case 'AgentNative:ClearRefs':
         this.#clearRefs();
         return { ok: true, epoch: this.#epoch };
@@ -562,5 +564,110 @@ export class AgentNativeChild extends JSWindowActorChild {
       return { ok: true, ref, action, key: keyName };
     }
     return { ok: false, code: 'INVALID_ACTION', error: `Unsupported action: ${String(action)}` };
+  }
+
+  /**
+   * Event-driven bounded DOM condition wait (`MutationObserver` + `setTimeout`).
+   * Cleans up observer & timer unconditionally on match, timeout, `pagehide`, or `didDestroy`.
+   */
+  #waitForCondition(options) {
+    const doc = this.document;
+    const win = this.contentWindow;
+    const timeoutMs = clampInt(options.timeoutMs, 5000, 50, 30_000);
+    const urlContains = options.urlContains ? String(options.urlContains) : '';
+    const textContains = options.textContains ? String(options.textContains).toLowerCase() : '';
+    const roleFilter = options.role ? String(options.role).toLowerCase() : '';
+    const labelContains = options.labelContains ? String(options.labelContains).toLowerCase() : '';
+    const startMs = Date.now();
+
+    const checkNow = () => {
+      const href = doc.location?.href ?? '';
+      if (urlContains && !href.includes(urlContains)) return false;
+      const root = doc.body ?? doc.documentElement;
+      if (!root) return !textContains && !roleFilter && !labelContains;
+
+      const sharedBudget = { remaining: MAX_VISITED_DOM_NODES };
+      if (textContains) {
+        const txt = collectBoundedText(root, 32_000, sharedBudget).toLowerCase();
+        if (!txt.includes(textContains)) return false;
+      }
+      if (roleFilter || labelContains) {
+        const walker = doc.createTreeWalker(root, 1 /* SHOW_ELEMENT */);
+        let el;
+        let found = false;
+        while (sharedBudget.remaining > 0 && (el = walker.nextNode())) {
+          sharedBudget.remaining--;
+          if (!this.#isInteractiveElement(el)) continue;
+          const tag = el.tagName.toLowerCase();
+          const role = inferRole(el, tag);
+          if (roleFilter && role !== roleFilter) continue;
+          if (labelContains) {
+            const label = (el.getAttribute?.('aria-label') || el.placeholder || el.name || collectBoundedText(el, 120, sharedBudget) || '').toLowerCase();
+            if (!label.includes(labelContains)) continue;
+          }
+          const st = this.#checkActionability(el);
+          if (st.actionable) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) return false;
+      }
+      return true;
+    };
+
+    if (checkNow()) {
+      return Promise.resolve({ ok: true, matched: true, elapsedMs: 0, url: doc.location?.href ?? '' });
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let observer = null;
+      let timer = null;
+      let coalesceTimer = null;
+
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        if (timer) win.clearTimeout(timer);
+        if (coalesceTimer) win.clearTimeout(coalesceTimer);
+        if (observer) {
+          try { observer.disconnect(); } catch {}
+          observer = null;
+        }
+        this.#abort.signal.removeEventListener('abort', onAbort);
+        win.removeEventListener('pagehide', onAbort);
+        resolve(payload);
+      };
+
+      const onAbort = () => {
+        finish({ ok: false, code: 'WAIT_TIMEOUT', matched: false, elapsedMs: Date.now() - startMs, error: 'Page navigated or destroyed while waiting' });
+      };
+
+      this.#abort.signal.addEventListener('abort', onAbort, { once: true });
+      win.addEventListener('pagehide', onAbort, { once: true });
+
+      const target = doc.body ?? doc.documentElement;
+      if (target && typeof win.MutationObserver === 'function') {
+        observer = new win.MutationObserver(() => {
+          if (settled || coalesceTimer) return;
+          // Coalesce high-frequency DOM mutations so pathological pages never spin the content thread
+          coalesceTimer = win.setTimeout(() => {
+            coalesceTimer = null;
+            if (!settled && checkNow()) {
+              finish({ ok: true, matched: true, elapsedMs: Date.now() - startMs, url: doc.location?.href ?? '' });
+            }
+          }, 25);
+        });
+        observer.observe(target, Cu.cloneInto({ childList: true, subtree: true, attributes: true, characterData: true }, win));
+      }
+
+      timer = win.setTimeout(() => {
+        const matched = checkNow();
+        finish(matched
+          ? { ok: true, matched: true, elapsedMs: Date.now() - startMs, url: doc.location?.href ?? '' }
+          : { ok: false, code: 'WAIT_TIMEOUT', matched: false, elapsedMs: Date.now() - startMs, error: `Timed out after ${timeoutMs}ms waiting for page condition` });
+      }, timeoutMs);
+    });
   }
 }

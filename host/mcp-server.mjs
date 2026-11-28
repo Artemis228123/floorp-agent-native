@@ -73,6 +73,37 @@ export const MCP_TOOLS = Object.freeze([
     description: 'Trigger the browser-embedded agent task runner on a tab with strict token and step budgets.',
     inputSchema: { type: 'object', required: ['tabId', 'prompt'], properties: { tabId: { type: 'integer' }, prompt: { type: 'string' }, viewMode: { type: 'string', enum: ['read', 'act', 'diff'] }, tokenBudget: { type: 'integer' }, maxSteps: { type: 'integer' } } },
   },
+  {
+    name: 'browser_wait',
+    description: 'Event-driven bounded wait for a URL substring, page text, or actionable semantic element (role/label) without polling leaks.',
+    inputSchema: { type: 'object', required: ['tabId'], properties: { tabId: { type: 'integer' }, timeoutMs: { type: 'integer' }, urlContains: { type: 'string' }, textContains: { type: 'string' }, role: { type: 'string' }, labelContains: { type: 'string' } } },
+  },
+  {
+    name: 'browser_routines',
+    description: 'Record, auto-suggest, compile, run (zero-LLM fast path with 3-tier self-healing & auto-patching), resume after human gate, rollback revisions, or inspect per-origin site memory.',
+    inputSchema: {
+      type: 'object',
+      required: ['op'],
+      properties: {
+        op: { type: 'string', enum: ['recordStart', 'recordStop', 'suggest', 'list', 'get', 'save', 'delete', 'run', 'resume', 'rollback', 'siteMemory'] },
+        routineId: { type: 'string' },
+        id: { type: 'string' },
+        name: { type: 'string' },
+        tabId: { type: 'integer' },
+        cookieStoreId: { type: 'string' },
+        runId: { type: 'string' },
+        routine: { type: 'object' },
+        args: { type: 'object' },
+        autoHeal: { type: 'boolean' },
+        autoPatch: { type: 'boolean' },
+        allowHealDestructive: { type: 'boolean' },
+        autoSave: { type: 'boolean' },
+        version: { type: 'integer' },
+        origin: { type: 'string' },
+        minOccurrences: { type: 'integer' },
+      },
+    },
+  },
 ]);
 
 const TOOL_OP_MAP = Object.freeze({
@@ -119,6 +150,19 @@ const TOOL_OP_MAP = Object.freeze({
     stats: METHODS.MEMORY_STATS,
     hibernate: METHODS.MEMORY_GC_TABS,
   },
+  browser_routines: {
+    recordStart: METHODS.ROUTINES_RECORD_START,
+    recordStop: METHODS.ROUTINES_RECORD_STOP,
+    suggest: METHODS.ROUTINES_SUGGEST,
+    list: METHODS.ROUTINES_LIST,
+    get: METHODS.ROUTINES_GET,
+    save: METHODS.ROUTINES_SAVE,
+    delete: METHODS.ROUTINES_DELETE,
+    run: METHODS.ROUTINES_RUN,
+    resume: METHODS.ROUTINES_RESUME,
+    rollback: METHODS.ROUTINES_ROLLBACK,
+    siteMemory: METHODS.ROUTINES_SITE_MEMORY,
+  },
 });
 
 function mapToolToRpc(toolName, args = {}) {
@@ -129,6 +173,7 @@ function mapToolToRpc(toolName, args = {}) {
     case 'browser_diff': return [METHODS.PAGE_DIFF, cleanParams];
     case 'browser_raw_html': return [METHODS.PAGE_RAW_HTML, cleanParams];
     case 'browser_act': return [METHODS.PAGE_ACT, cleanParams];
+    case 'browser_wait': return [METHODS.PAGE_WAIT_FOR, cleanParams];
     case 'browser_run_agent': return [METHODS.AGENT_RUN, cleanParams];
     default: {
       const table = TOOL_OP_MAP[toolName];

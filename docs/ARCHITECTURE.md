@@ -32,3 +32,17 @@ Allowing an AI agent to browse untrusted web pages while holding browser-level p
 ## Human-in-the-Loop Gate Handoff
 
 This project does **not** perform CAPTCHA solving, anti-bot evasion, or fingerprint spoofing. When structural challenge signals are detected, `humanGate.detected = true` is reported across `read`, `snapshot`, and `diff` views, and `tabs.handoffHuman` restores/focuses that tab for manual completion.
+
+## 5. Procedural Routine Compilation, 3-Tier Self-Healing & Site Memory (`routines/`)
+
+Recurring website tasks compile down into deterministic zero-LLM playbooks instead of repeating full LLM navigation on every visit:
+
+1. **Multi-Signal Semantic Anchors (`routines/anchor.mjs`):** Each `act` step stores `{ role, tag, label, labelTokens, name, hrefPath, inputType, headings, neighbors, destructive, isPassword }`. URL matching uses a ReDoS-free wildcard matcher (`matchUrlPattern`, no dynamic `RegExp` construction).
+2. **Trace Recording & Auto-Pattern Mining (`routines/compiler.mjs`):** A bounded passive trace ring (default 400 events, password values scrubbed on ingestion) detects recurring 2–8 step workflows across runs (`routines.suggest`) and auto-parameterizes any `fill`/`select` input whose value differed across occurrences.
+3. **3-Tier Self-Healing & Versioned Auto-Patching (`routines/runner.mjs`, `routines/store.mjs`):**
+   - **Tier 0:** Exact semantic match (`0` LLM calls).
+   - **Tier 1:** Deterministic multi-signal scorer (`0` LLM calls) requiring `confidence >= 0.68`, runner-up `ambiguityMargin >= 0.12`, compatible role family, matching password/non-password boundary, and destructive-action refusal unless `allowHealDestructive: true`.
+   - **Tier 2:** Optional single-step pluggable `healer` callback receiving only the broken step + compact `@eN` snapshot.
+   - Every verified heal records a versioned revision (capped at 10 revisions/routine, 100 routines, 50 steps/routine) so future runs revert to Tier 0 and operators can `routines.rollback` anytime.
+   - Every step dispatches through the session's policy-enforcing RPC handler (preserving container isolation, least-privilege defaults, and human-gate pause/resume checkpoints).
+4. **Event-Driven `page.waitFor` & Site Memory (`routines/site-memory.mjs`):** Live Gecko `AgentNativeChild.sys.mjs` implements `AgentNative:WaitFor` using a 25 ms-coalesced `MutationObserver` + shared node visit budget + unconditional cleanup on match, timeout, `pagehide`, and `didDestroy`. `BoundedSiteMemory` caches per-origin preferred view modes, known human-gate patterns, and linked routines in a strict 64-origin LRU.

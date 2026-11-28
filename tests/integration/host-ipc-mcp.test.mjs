@@ -120,7 +120,12 @@ test('End-to-end IPC daemon (with authToken), Native Messaging bridge, MCP 2.0 c
   assert.equal(await mcp({ jsonrpc: '2.0', method: 'notifications/initialized' }), undefined, 'JSON-RPC 2.0 notifications must not emit a response');
   assert.deepEqual((await mcp({ jsonrpc: '2.0', id: 'p1', method: 'ping' })).result, {});
   const tools = await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
-  assert.ok(tools.result.tools.length >= 13);
+  assert.ok(tools.result.tools.length >= 15);
+  assert.ok(tools.result.tools.some(tool => tool.name === 'browser_routines'));
+  assert.ok(tools.result.tools.some(tool => tool.name === 'browser_wait'));
+  const routinesCall = await mcp({ jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'browser_routines', arguments: { op: 'list' } } });
+  const parsedRoutines = JSON.parse(routinesCall.result.content[0].text);
+  assert.ok(parsedRoutines.some(r => r.id === 'replay-failed-webhooks'));
   const badOp = await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'browser_har', arguments: { op: 'bogus' } } });
   assert.equal(badOp.error.code, ERROR_CODES.INVALID_PARAMS);
   const harCall = await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'browser_har', arguments: { op: 'export', scrubSecrets: true } } });

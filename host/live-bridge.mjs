@@ -26,6 +26,7 @@ import {
   METHODS,
   validateIncomingRequest,
 } from '../protocol/schema.mjs';
+import { ROUTINE_METHODS, RoutineEngine } from '../routines/index.mjs';
 import { EmbeddedAgentRunner } from './agent-runner.mjs';
 import { attachNativeMessagingStreams, encodeNativeMessage } from './native-messaging.mjs';
 
@@ -39,6 +40,7 @@ const TAB_TARGETED_METHODS = new Set([
   METHODS.PAGE_DIFF,
   METHODS.PAGE_RAW_HTML,
   METHODS.PAGE_ACT,
+  METHODS.PAGE_WAIT_FOR,
   METHODS.HAR_EXPORT,
   METHODS.HAR_CLEAR,
 ]);
@@ -86,9 +88,12 @@ export class LiveNativeMessagingBridge {
   #timeoutMs;
   #maxPending;
   #pending = new Map(); // uuid -> { resolve, reject, timer }
+  #tabSnapshots = new Map(); // Bounded per-tab snapshot cache (max 64) for semantic trace anchoring
+  #tabContainers = new Map(); // Bounded per-tab cookieStoreId cache (max 128) for trace container tagging
   #attached = null;
   #closed = false;
   #agentRunner;
+  #routineEngine;
 
   constructor(inputStream, outputStream, options = {}) {
     this.#input = inputStream;
@@ -99,6 +104,14 @@ export class LiveNativeMessagingBridge {
     this.#agentRunner = new EmbeddedAgentRunner(
       (method, params) => this.invoke(method, params),
       { maxHistory: options.maxAgentHistory ?? 100, planner: options.planner },
+    );
+    this.#routineEngine = new RoutineEngine(
+      (method, params) => this.invoke(method, params),
+      {
+        routinesFile: options.routinesFile,
+        healer: options.healer,
+        maxRoutines: options.maxRoutines,
+      },
     );
 
     this.#attached = attachNativeMessagingStreams(
@@ -189,6 +202,9 @@ export class LiveNativeMessagingBridge {
         if (frame.method === METHODS.AGENT_CANCEL) {
           return createResponse(id, this.#agentRunner.cancel(frame.params?.runId));
         }
+        if (ROUTINE_METHODS.has(frame.method)) {
+          return createResponse(id, await this.#routineEngine.invoke(frame.method, frame.params ?? {}, this.#policy.getAllowedContainerIds()));
+        }
         return createErrorResponse(id, ERROR_CODES.METHOD_NOT_FOUND, `Unsupported browser-initiated method: ${frame.method}`);
       } catch (err) {
         return createErrorResponse(id, ERROR_CODES.INTERNAL_ERROR, err instanceof Error ? err.message : String(err));
@@ -232,6 +248,15 @@ export class LiveNativeMessagingBridge {
     if (check.method === METHODS.AGENT_CANCEL) {
       return createResponse(check.id, this.#agentRunner.cancel(normalizedParams.runId));
     }
+    if (ROUTINE_METHODS.has(check.method)) {
+      try {
+        const res = await this.#routineEngine.invoke(check.method, normalizedParams, this.#policy.getAllowedContainerIds());
+        return createResponse(check.id, res);
+      } catch (err) {
+        const code = typeof err?.rpcCode === 'number' ? err.rpcCode : ERROR_CODES.INTERNAL_ERROR;
+        return createErrorResponse(check.id, code, err instanceof Error ? err.message : String(err), err?.rpcData);
+      }
+    }
 
     try {
       // Enforce container scope where tabId targets resolve!
@@ -255,6 +280,9 @@ export class LiveNativeMessagingBridge {
       if (browserReply.error) {
         return createErrorResponse(check.id, browserReply.error.code ?? ERROR_CODES.INTERNAL_ERROR, browserReply.error.message, browserReply.error.data);
       }
+
+      // Observe live browser actions/snapshots into RoutineEngine trace miner & site memory (bounded)
+      this.#observeLiveResult(check.method, normalizedParams, browserReply.result);
 
       // Constrain unfiltered list/export results to granted container stores
       let finalResult = browserReply.result;
@@ -291,9 +319,68 @@ export class LiveNativeMessagingBridge {
     return reply.result;
   }
 
+  #rememberTabContainer(tabId, cookieStoreId) {
+    if (!Number.isInteger(tabId) || !cookieStoreId) return;
+    if (this.#tabContainers.size >= 128 && !this.#tabContainers.has(tabId)) {
+      const oldest = this.#tabContainers.keys().next().value;
+      if (oldest !== undefined) this.#tabContainers.delete(oldest);
+    }
+    this.#tabContainers.set(tabId, String(cookieStoreId).slice(0, 64));
+  }
+
+  #observeLiveResult(method, params, result) {
+    if (!result || typeof result !== 'object') return;
+    if (method === METHODS.TABS_LIST && Array.isArray(result)) {
+      for (const t of result.slice(0, 128)) this.#rememberTabContainer(Number(t.tabId), t.cookieStoreId);
+    } else if ((method === METHODS.TABS_OPEN || method === METHODS.TABS_OPEN_BG_WINDOW) && result.tabId !== undefined) {
+      this.#rememberTabContainer(Number(result.tabId), result.cookieStoreId ?? params.cookieStoreId ?? 'firefox-default');
+    } else if (method === METHODS.TABS_CLOSE) {
+      this.#tabSnapshots.delete(Number(params.tabId));
+      this.#tabContainers.delete(Number(params.tabId));
+    } else if (method === METHODS.TABS_NAVIGATE) {
+      const tid = Number(params.tabId);
+      this.#tabSnapshots.delete(tid);
+      this.#routineEngine.observeAction({
+        kind: 'navigate',
+        tabId: tid,
+        cookieStoreId: this.#tabContainers.get(tid) ?? params.cookieStoreId ?? 'firefox-default',
+        url: result.url ?? params.url,
+      });
+    } else if (method === METHODS.PAGE_SNAPSHOT && Array.isArray(result.nodes)) {
+      const tid = Number(params.tabId);
+      if (this.#tabSnapshots.size >= 64 && !this.#tabSnapshots.has(tid)) {
+        const oldest = this.#tabSnapshots.keys().next().value;
+        if (oldest !== undefined) this.#tabSnapshots.delete(oldest);
+      }
+      this.#tabSnapshots.set(tid, result);
+      this.#routineEngine.observePage({ url: result.url, viewMode: 'act', humanGate: result.humanGate, snapshot: result });
+    } else if (method === METHODS.PAGE_READ && !params.passive) {
+      this.#routineEngine.observePage({ url: result.url, viewMode: 'read', humanGate: result.humanGate });
+    } else if (method === METHODS.PAGE_ACT && result.ok) {
+      const tid = Number(params.tabId);
+      const snap = this.#tabSnapshots.get(tid) ?? null;
+      const node = snap?.nodes?.find(n => n.ref === params.ref) ?? null;
+      this.#routineEngine.observeAction({
+        kind: 'act',
+        action: params.action,
+        tabId: tid,
+        cookieStoreId: this.#tabContainers.get(tid) ?? 'firefox-default',
+        url: snap?.url ?? '',
+        node,
+        snapshot: snap,
+        deltaY: params.deltaY,
+        key: params.key,
+        redacted: Boolean(result.redacted || node?.redacted || node?.inputType === 'password'),
+        ...(!result.redacted && params.value !== undefined ? { value: params.value } : {}),
+      });
+    }
+  }
+
   close(reason = 'Bridge closed') {
     if (this.#closed) return;
     this.#closed = true;
+    this.#tabSnapshots.clear();
+    this.#tabContainers.clear();
     this.#attached?.detach();
     this.#attached = null;
     for (const [, waiter] of this.#pending.entries()) {

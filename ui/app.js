@@ -91,6 +91,77 @@ function renderInspector() {
     return;
   }
 
+  if (domain === 'routines') {
+    const routines = state.routines ?? [];
+    const suggestions = state.routineSuggestions ?? [];
+    const sites = state.siteMemory ?? [];
+    body.appendChild(el('p', {
+      className: 'muted',
+      textContent: `${routines.length} compiled routine(s) · ${suggestions.length} auto-suggested pattern(s) · ${sites.length} site memory origin(s)`,
+    }));
+    for (const r of routines) {
+      const actions = el('div', { className: 'sandbox-actions' });
+      const runBtn = el('button', { type: 'button', className: 'btn btn-secondary', textContent: 'Run Zero-LLM' });
+      runBtn.addEventListener('click', async () => {
+        if (!state?.tabs?.length) return;
+        const reply = await rpc('routines.run', { routineId: r.id, tabId: state.tabs[0].tabId, args: { status: 'failed' } });
+        document.getElementById('agent-result').textContent = reply.result
+          ? `Routine "${r.id}" v${reply.result.routineVersion}: ${reply.result.stepsExecuted} steps, ${reply.result.healsApplied.length} heal(s), ~${reply.result.tokensSavedEstimate} tok saved (0 LLM calls).`
+          : `Routine error: ${reply.error?.message ?? 'unknown'}`;
+        await loadState();
+      });
+      actions.appendChild(runBtn);
+      if (r.revisionCount > 0) {
+        const rbBtn = el('button', { type: 'button', className: 'btn btn-secondary', textContent: 'Rollback' });
+        rbBtn.addEventListener('click', async () => {
+          const reply = await rpc('routines.rollback', { routineId: r.id });
+          document.getElementById('agent-result').textContent = reply.result
+            ? `Rolled back "${r.id}" to v${reply.result.version}.`
+            : `Rollback error: ${reply.error?.message ?? 'unknown'}`;
+          await loadState();
+        });
+        actions.appendChild(rbBtn);
+      }
+      body.appendChild(el('div', { className: 'item-card' }, [
+        el('div', { className: 'item-head' }, [
+          el('span', { textContent: `${r.name} (v${r.version})` }),
+          el('span', { className: 'pill pill-ok', textContent: `${r.stepCount} steps` }),
+        ]),
+        el('div', { className: 'mono', textContent: `id=${r.id} · runs=${r.stats.runsSucceeded}/${r.stats.runsTotal} · heals=${r.stats.healsTotal} · saved=${r.stats.tokensSavedTotal} tok` }),
+        el('div', { className: 'mono', textContent: `url=${r.urlPattern || '*'} · container=${r.cookieStoreId || 'any'}` }),
+        actions,
+      ]));
+    }
+    for (const sug of suggestions) {
+      const saveBtn = el('button', { type: 'button', className: 'btn btn-primary', textContent: 'Compile Suggestion' });
+      saveBtn.addEventListener('click', async () => {
+        const reply = await rpc('routines.save', { routine: sug.proposedRoutine });
+        document.getElementById('agent-result').textContent = reply.result
+          ? `Compiled suggested routine "${reply.result.id}" (${reply.result.steps.length} steps).`
+          : `Compile error: ${reply.error?.message ?? 'unknown'}`;
+        await loadState();
+      });
+      body.appendChild(el('div', { className: 'item-card' }, [
+        el('div', { className: 'item-head' }, [
+          el('span', { textContent: `Pattern detected (${sug.occurrences}x)` }),
+          el('span', { className: 'pill pill-warn', textContent: `~${sug.estimatedTokensSavedPerRun} tok/run` }),
+        ]),
+        el('div', { className: 'mono', textContent: `${sug.urlPattern} · params=[${sug.parameterizedArgs.join(', ') || 'none'}]` }),
+        saveBtn,
+      ]));
+    }
+    for (const s of sites.slice(0, 4)) {
+      body.appendChild(el('div', { className: 'item-card' }, [
+        el('div', { className: 'item-head' }, [
+          el('span', { textContent: `Site Memory: ${s.origin}` }),
+          el('span', { className: 'pill pill-ok', textContent: `${s.visits} visit(s)` }),
+        ]),
+        el('div', { className: 'mono', textContent: `preferred=${s.preferredViewMode} · routines=${s.linkedRoutines.length} · knownGates=${s.knownGatePatterns.length}` }),
+      ]));
+    }
+    return;
+  }
+
   if (domain === 'har') {
     const s = state.harStats ?? { currentEntries: 0, maxEntries: 500, currentBytes: 0, maxTotalBytes: 1, evictedTotal: 0 };
     body.appendChild(el('p', {
@@ -210,6 +281,24 @@ document.getElementById('run-agent-btn').addEventListener('click', async () => {
   const tabId = state.tabs[0].tabId;
   const reply = await rpc('agent.run', { tabId, prompt: 'Inspect failed HAR requests and summarize tab', viewMode: currentView });
   document.getElementById('agent-result').textContent = reply.result?.summary ?? JSON.stringify(reply.error);
+});
+
+document.getElementById('heal-demo-btn').addEventListener('click', async () => {
+  const res = await fetch('/api/demo/self-heal', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Agent-Token': SESSION_TOKEN },
+  });
+  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (!res.ok || data.error) {
+    document.getElementById('agent-result').textContent = `Self-heal demo failed: ${data.error ?? `HTTP ${res.status}`}`;
+    return;
+  }
+  const heal = data.healsApplied?.[0];
+  document.getElementById('agent-result').textContent = heal
+    ? `Self-healed "${heal.fromLabel}" -> "${heal.toLabel}" (Tier ${heal.tier}, confidence ${heal.confidence}, margin ${heal.margin}, auto-patched to v${heal.patchedToVersion}, saved ~${data.tokensSavedEstimate} tok with 0 LLM calls).`
+    : `Zero-LLM replay succeeded (${data.stepsExecuted} steps, saved ~${data.tokensSavedEstimate} tok, v${data.routineVersion}).`;
+  document.getElementById('inspector-tab').value = 'routines';
+  await loadState();
 });
 
 document.getElementById('handoff-btn').addEventListener('click', async () => {

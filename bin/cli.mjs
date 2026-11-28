@@ -209,7 +209,7 @@ export async function startWorkbenchServer(runtime, port = 0) {
       if (req.method === 'GET' && url.pathname === '/api/state') {
         // Strictly read-only queries (PREFS_LIST + PAGE_PEEK_SNAPSHOT) so dashboard polling
         // NEVER invalidates live agent @eN refs or churns preference snapshots!
-        const [health, tabs, containers, cookies, prefsRes, addons, harStats, harExport] = await Promise.all([
+        const [health, tabs, containers, cookies, prefsRes, addons, harStats, harExport, routines, routineSuggestions, siteMemory] = await Promise.all([
           runtime.invoke(METHODS.HEALTH),
           runtime.invoke(METHODS.TABS_LIST),
           runtime.invoke(METHODS.CONTAINERS_LIST),
@@ -218,6 +218,9 @@ export async function startWorkbenchServer(runtime, port = 0) {
           runtime.invoke(METHODS.ADDONS_LIST),
           runtime.invoke(METHODS.HAR_STATS),
           runtime.invoke(METHODS.HAR_EXPORT, { scrubSecrets: true }),
+          runtime.invoke(METHODS.ROUTINES_LIST).catch(() => []),
+          runtime.invoke(METHODS.ROUTINES_SUGGEST).catch(() => []),
+          runtime.invoke(METHODS.ROUTINES_SITE_MEMORY).catch(() => []),
         ]);
 
         const primaryTabId = Array.isArray(tabs) && tabs.length > 0 ? tabs[0].tabId : null;
@@ -242,6 +245,9 @@ export async function startWorkbenchServer(runtime, port = 0) {
           addons,
           harStats,
           harEntries: harExport?.log?.entries ?? [],
+          routines,
+          routineSuggestions,
+          siteMemory,
           readView,
           actView,
           handoffs: typeof runtime.getHumanHandoffs === 'function' ? runtime.getHumanHandoffs() : [],
@@ -298,6 +304,50 @@ export async function startWorkbenchServer(runtime, port = 0) {
         } catch (err) {
           res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/demo/self-heal') {
+        // Mutate a temporary isolated tab (inject top banner shifting every @eN ref + rename button)
+        // and execute the compiled zero-LLM routine so operators can inspect Tier-1 self-healing live!
+        let tempTabId = null;
+        try {
+          const mutatedHtml = `<!doctype html><html><head><title>Checkout Orders — Ops Portal (v2 UI)</title></head><body>
+            <div class="banner"><button type="button" aria-label="Dismiss announcement">Dismiss announcement</button><a href="/changelog">What's new</a></div>
+            <main>
+              <h1>Pending Orders</h1>
+              <div class="toolbar">
+                <input type="search" name="q" aria-label="Search orders" placeholder="Filter ID...">
+                <select name="status" aria-label="Webhook status"><option value="all">All</option><option value="failed">Failed</option></select>
+                <input type="checkbox" name="dryrun" aria-label="Dry run mode">
+                <button type="button" aria-label="Retry selected webhooks">Retry selected webhooks</button>
+                <button type="button" disabled aria-label="Delete archive">Delete archive</button>
+              </div>
+            </main>
+          </body></html>`;
+          const opened = await runtime.invoke(METHODS.TABS_OPEN, {
+            url: 'https://ops.example.test/orders',
+            cookieStoreId: 'firefox-container-1',
+            html: mutatedHtml,
+          });
+          tempTabId = opened.tabId;
+          const runRes = await runtime.invoke(METHODS.ROUTINES_RUN, {
+            routineId: 'replay-failed-webhooks',
+            tabId: tempTabId,
+            args: { status: 'failed' },
+            autoHeal: true,
+            autoPatch: true,
+          });
+          res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(runRes));
+        } catch (err) {
+          res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+        } finally {
+          if (tempTabId !== null) {
+            await runtime.invoke(METHODS.TABS_CLOSE, { tabId: tempTabId }).catch(() => {});
+          }
         }
         return;
       }
@@ -423,12 +473,13 @@ async function runSoak(cycles = 500) {
 async function main() {
   const { cmd, positionals, flags } = parseArgs(process.argv);
   const authToken = flags.token ? String(flags.token) : (process.env.FLOORP_AGENT_TOKEN || undefined);
+  const routinesFile = flags['routines-file'] ? String(flags['routines-file']) : undefined;
   const policy = createCapabilityPolicy(flags['allow-privileged'] ? ALL_CAPABILITIES : SAFE_DEFAULT_CAPABILITIES);
 
   if (cmd === 'serve') {
     const runtime = flags.connect
       ? createRemoteRuntimeProxy(String(flags.connect), authToken)
-      : new FloorpNativeRuntime({ policy: createCapabilityPolicy(ALL_CAPABILITIES) });
+      : new FloorpNativeRuntime({ policy: createCapabilityPolicy(ALL_CAPABILITIES), routinesFile });
     const port = clampFiniteInt(flags.port, 0, 0, 65535, 'port');
     const { url } = await startWorkbenchServer(runtime, port);
     console.log(`Gecko Agent-Native Workbench listening at ${url}`);
@@ -436,7 +487,7 @@ async function main() {
   }
 
   if (cmd === 'daemon') {
-    const runtime = new FloorpNativeRuntime({ policy });
+    const runtime = new FloorpNativeRuntime({ policy, routinesFile });
     const endpoint = flags.endpoint ?? defaultIpcEndpoint(flags.session ?? 'default');
     const daemon = await startIpcDaemon(runtime, { endpoint, authToken });
     console.log(`Gecko Agent-Native IPC daemon listening on ${daemon.endpoint} (privileged=${Boolean(flags['allow-privileged'])}, auth=${daemon.authRequired})`);
@@ -446,7 +497,7 @@ async function main() {
 
   if (cmd === 'native-host') {
     const endpoint = flags.endpoint ?? defaultIpcEndpoint(flags.session ?? 'live');
-    const bridge = new LiveNativeMessagingBridge(process.stdin, process.stdout, { policy });
+    const bridge = new LiveNativeMessagingBridge(process.stdin, process.stdout, { policy, routinesFile });
     const daemon = await startIpcDaemon(bridge, { endpoint, authToken });
     const shutdown = async () => {
       bridge.close();
@@ -461,7 +512,7 @@ async function main() {
   if (cmd === 'mcp') {
     const runtime = flags.connect
       ? createRemoteRuntimeProxy(String(flags.connect), authToken)
-      : new FloorpNativeRuntime({ policy });
+      : new FloorpNativeRuntime({ policy, routinesFile });
     const handleMcp = createMcpHandler(runtime);
     const decoder = new StringDecoder('utf8');
     let buf = '';
