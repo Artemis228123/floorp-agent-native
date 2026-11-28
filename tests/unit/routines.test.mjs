@@ -14,6 +14,7 @@ import {
   resolveSemanticAnchor,
   sanitizeUrlForDiagnostics,
   sanitizeUrlForStorage,
+  sanitizeUrlPattern,
 } from '../../routines/anchor.mjs';
 import { BoundedSiteMemory } from '../../routines/site-memory.mjs';
 import { BoundedRoutineStore } from '../../routines/store.mjs';
@@ -840,4 +841,35 @@ test('Round 2 hardening: root-page matching, per-container recording & eviction 
   const badRecFile = path.join(tmpDir, 'bad-rec.json');
   writeFileSync(badRecFile, JSON.stringify({ version: '1.3.0', generation: 1, routines: [{ id: 'broken', steps: [] }] }), 'utf8');
   assert.throws(() => new BoundedRoutineStore({ filePath: badRecFile }), /invalid step count/i);
+
+  // Round 4 fixes: network-path `//` & oversized userinfo stripped from urlPattern, duplicate canonical IDs & oversized/corrupt revision prefixes rejected on load!
+  assert.equal(sanitizeUrlPattern('//user:secret@example.test/path/*?q=1#x'), '//example.test/path/*');
+  assert.equal(sanitizeUrlPattern(`https://${'u'.repeat(1500)}:supersecret@example.test/orders/*?token=1`), 'https://example.test/orders/*');
+
+  const dupIdFile = path.join(tmpDir, 'dup-id.json');
+  writeFileSync(dupIdFile, JSON.stringify({
+    version: '1.3.0',
+    generation: 1,
+    routines: [
+      { id: 'same/id', steps: [{ id: 's1', kind: 'navigate', url: 'https://a.example.test/' }] },
+      { id: 'same:id', steps: [{ id: 's1', kind: 'navigate', url: 'https://b.example.test/' }] },
+    ],
+  }), 'utf8');
+  assert.throws(() => new BoundedRoutineStore({ filePath: dupIdFile }), /duplicate canonical routine id/i);
+
+  const oversizedRevFile = path.join(tmpDir, 'oversized-rev.json');
+  writeFileSync(oversizedRevFile, JSON.stringify({
+    version: '1.3.0',
+    generation: 1,
+    routines: [{
+      id: 'rev-overflow',
+      steps: [{ id: 's1', kind: 'navigate', url: 'https://a.example.test/' }],
+      revisions: [
+        { version: 1, steps: [] }, // Corrupt prefix entry MUST NOT be silently sliced away!
+        { version: 2, steps: [{ id: 's1', kind: 'navigate', url: 'https://a.example.test/' }] },
+        { version: 3, steps: [{ id: 's1', kind: 'navigate', url: 'https://a.example.test/' }] },
+      ],
+    }],
+  }), 'utf8');
+  assert.throws(() => new BoundedRoutineStore({ filePath: oversizedRevFile, maxRevisionsPerRoutine: 2 }), /exceeding maxRevisions/i);
 });

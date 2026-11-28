@@ -123,7 +123,7 @@ function isSensitiveParamName(paramName) {
  */
 export function sanitizeUrlForStorage(rawUrl, options = {}) {
   if (!rawUrl) return '';
-  const str = String(rawUrl).trim().slice(0, 1024);
+  const str = String(rawUrl).trim();
   const stripAllQuery = options.stripAllQuery === true;
   try {
     const u = new URL(str);
@@ -139,8 +139,8 @@ export function sanitizeUrlForStorage(rawUrl, options = {}) {
     }
     return u.toString().slice(0, 512);
   } catch {
-    // Strip authority userinfo, query, and fragment safely on non-standard URLs
-    return str.replace(/\/\/[^/@\s]+@/, '//').split(/[?#]/)[0].slice(0, 512);
+    // Strip authority userinfo (including network-path `//` and oversized userinfo), query, and fragment BEFORE slicing
+    return sanitizeUrlPattern(str).slice(0, 512);
   }
 }
 
@@ -151,22 +151,29 @@ export function sanitizeUrlForDiagnostics(rawUrl) {
 /**
  * Normalize a routine/step `urlPattern` before storing or logging it:
  *  - Preserves `*` wildcards in the pathname (e.g., `https://ops.example.test/orders/*`)
- *  - Strips userinfo (`user:pass@`), query strings (`?token=...`), and fragments (`#access_token=...`)
- *    since `matchUrlPattern` matches `origin + pathname` only.
+ *  - Handles both `scheme://` AND network-path `//` authorities and strips userinfo BEFORE any length slicing
+ *  - Strips query strings (`?token=...`) and fragments (`#access_token=...`) since `matchUrlPattern` matches `origin + pathname` only.
  */
 export function sanitizeUrlPattern(rawPattern) {
-  const str = String(rawPattern ?? '').trim().slice(0, 1024);
+  const str = String(rawPattern ?? '').trim();
   if (!str) return '';
   const noFragOrQuery = str.split(/[?#]/)[0];
   const schemeIdx = noFragOrQuery.indexOf('://');
+  let prefix = '';
+  let rest = '';
   if (schemeIdx > 0) {
-    const scheme = noFragOrQuery.slice(0, schemeIdx + 3);
-    const rest = noFragOrQuery.slice(schemeIdx + 3);
-    const slashIdx = rest.indexOf('/');
+    prefix = noFragOrQuery.slice(0, schemeIdx + 3);
+    rest = noFragOrQuery.slice(schemeIdx + 3);
+  } else if (noFragOrQuery.startsWith('//')) {
+    prefix = '//';
+    rest = noFragOrQuery.slice(2);
+  }
+  if (prefix) {
+    const slashIdx = rest.search(/[\\/]/);
     const rawAuth = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
     const pathPart = slashIdx === -1 ? '' : rest.slice(slashIdx);
     const cleanAuth = rawAuth.includes('@') ? rawAuth.slice(rawAuth.lastIndexOf('@') + 1) : rawAuth;
-    return `${scheme}${cleanAuth}${pathPart}`.slice(0, 256);
+    return `${prefix}${cleanAuth}${pathPart}`.slice(0, 256);
   }
   return noFragOrQuery.slice(0, 256);
 }

@@ -213,6 +213,9 @@ export class BoundedRoutineStore {
         throw new Error(`Corrupt routines file "${this.#filePath}": routine at index ${idx} must be an object`);
       }
       const id = canonicalRoutineId(item.id);
+      if (this.#routines.has(id)) {
+        throw new Error(`Corrupt routines file "${this.#filePath}": duplicate canonical routine id "${id}" at index ${idx}`);
+      }
       const rawSteps = Array.isArray(item.steps) ? item.steps : null;
       if (!rawSteps || rawSteps.length === 0 || rawSteps.length > this.#maxSteps) {
         throw new Error(`Corrupt routines file "${this.#filePath}": routine "${id}" has invalid step count`);
@@ -223,9 +226,13 @@ export class BoundedRoutineStore {
         if (!Array.isArray(item.revisions)) {
           throw new Error(`Corrupt routines file "${this.#filePath}": routine "${id}" revisions must be an array`);
         }
-        for (const rev of item.revisions.slice(-this.#maxRevisions)) {
-          if (!rev || typeof rev !== 'object' || !Array.isArray(rev.steps) || rev.steps.length === 0 || rev.steps.length > this.#maxSteps) {
-            throw new Error(`Corrupt routines file "${this.#filePath}": routine "${id}" contains an invalid revision`);
+        if (item.revisions.length > this.#maxRevisions) {
+          throw new Error(`Corrupt or oversized routines file "${this.#filePath}": routine "${id}" has ${item.revisions.length} revisions exceeding maxRevisions (${this.#maxRevisions})`);
+        }
+        for (let rIdx = 0; rIdx < item.revisions.length; rIdx++) {
+          const rev = item.revisions[rIdx];
+          if (!rev || typeof rev !== 'object' || Array.isArray(rev) || !Array.isArray(rev.steps) || rev.steps.length === 0 || rev.steps.length > this.#maxSteps) {
+            throw new Error(`Corrupt routines file "${this.#filePath}": routine "${id}" contains an invalid revision at index ${rIdx}`);
           }
           revisions.push({
             version: clampFiniteInt(rev.version, 1, 1, 1_000_000, 'rev.version'),
