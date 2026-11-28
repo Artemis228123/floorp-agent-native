@@ -20,6 +20,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readlinkSync,
   rmSync,
   statSync,
 } from 'node:fs';
@@ -36,34 +37,66 @@ function safeTokenEquals(expected, actual) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function verifySafeAncestorChain(dir) {
-  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
-  let cur = path.dirname(path.resolve(dir));
-  const seen = new Set();
-  while (cur && !seen.has(cur)) {
-    seen.add(cur);
-    if (existsSync(cur)) {
-      const aLstat = lstatSync(cur);
-      if (aLstat.isSymbolicLink() && uid !== null && aLstat.uid !== 0) {
-        throw new Error(`IPC ancestor path is an untrusted symlink: ${cur}`);
+/**
+ * Validate EVERY lexical ancestor AND EVERY intermediate component reached when resolving
+ * root-owned symlinks so an untrusted owner or non-sticky writable intermediate parent
+ * inside a symlink target path can NEVER escape validation.
+ */
+export function verifySafeAncestorChain(dir, deps = {}) {
+  const fsExists = deps.existsSync ?? existsSync;
+  const fsLstat = deps.lstatSync ?? lstatSync;
+  const fsStat = deps.statSync ?? statSync;
+  const fsReadlink = deps.readlinkSync ?? readlinkSync;
+  const pathApi = deps.pathApi ?? path;
+  const uid = deps.uid !== undefined
+    ? deps.uid
+    : (typeof process.getuid === 'function' ? process.getuid() : null);
+
+  const startParent = pathApi.dirname(pathApi.resolve(dir));
+  const pending = [startParent];
+  const visited = new Set();
+  let symlinkHops = 0;
+
+  while (pending.length > 0) {
+    let cur = pending.pop();
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      let aLstat = null;
+      try {
+        aLstat = fsLstat(cur);
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
       }
-      const aStat = statSync(cur);
-      if (!aStat.isDirectory()) {
-        throw new Error(`IPC ancestor is not a directory: ${cur}`);
+      if (aLstat) {
+        if (aLstat.isSymbolicLink()) {
+          if (uid !== null && aLstat.uid !== 0) {
+            throw new Error(`IPC ancestor path is an untrusted symlink: ${cur}`);
+          }
+          if (++symlinkHops > 32) {
+            throw new Error(`Excessive symlink indirection in IPC ancestor chain: ${cur}`);
+          }
+          const linkRaw = fsReadlink(cur);
+          const resolvedTarget = pathApi.resolve(pathApi.dirname(cur), linkRaw);
+          pending.push(resolvedTarget);
+        }
+        const aStat = fsStat(cur);
+        if (!aStat.isDirectory()) {
+          throw new Error(`IPC ancestor is not a directory: ${cur}`);
+        }
+        if (uid !== null && aStat.uid !== 0 && aStat.uid !== uid) {
+          throw new Error(`IPC ancestor directory is owned by another untrusted UID (${aStat.uid}): ${cur}`);
+        }
+        // Reject ANY group-writable (0o020) OR world-writable (0o002) ancestor unless sticky bit (0o1000) protects entries!
+        const sticky = (aStat.mode & 0o1000) !== 0;
+        const groupOrWorldWritable = (aStat.mode & 0o022) !== 0;
+        if (groupOrWorldWritable && !sticky) {
+          throw new Error(`IPC ancestor directory is group/world-writable without sticky bit (${(aStat.mode & 0o7777).toString(8)}): ${cur}`);
+        }
       }
-      if (uid !== null && aStat.uid !== 0 && aStat.uid !== uid) {
-        throw new Error(`IPC ancestor directory is owned by another untrusted UID (${aStat.uid}): ${cur}`);
-      }
-      // Reject ANY group-writable (0o020) OR world-writable (0o002) ancestor unless sticky bit (0o1000) protects entries!
-      const sticky = (aStat.mode & 0o1000) !== 0;
-      const groupOrWorldWritable = (aStat.mode & 0o022) !== 0;
-      if (groupOrWorldWritable && !sticky) {
-        throw new Error(`IPC ancestor directory is group/world-writable without sticky bit (${(aStat.mode & 0o7777).toString(8)}): ${cur}`);
-      }
+      const next = pathApi.dirname(cur);
+      if (next === cur) break;
+      cur = next;
     }
-    const next = path.dirname(cur);
-    if (next === cur) break;
-    cur = next;
   }
 }
 

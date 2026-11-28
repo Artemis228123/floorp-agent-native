@@ -90,7 +90,7 @@ export class BoundedHarRingBuffer {
       ? truncateUtf8Safe(raw.responseBody ?? '', this.#maxBodyBytesPerEntry)
       : { text: '', truncated: Boolean(raw.responseBody), originalBytes: byteLengthOf(raw.responseBody ?? '') };
 
-    const safeTabId = Number.isInteger(raw.tabId) && raw.tabId >= 0 && raw.tabId <= Number.MAX_SAFE_INTEGER
+    const safeTabId = Number.isSafeInteger(raw.tabId) && raw.tabId >= 0
       ? raw.tabId
       : null;
 
@@ -216,7 +216,7 @@ export class BoundedHarRingBuffer {
     const fixedTruncationMarker = (entry) => ({
       startedDateTime: String(entry.startedDateTime ?? '').slice(0, 32),
       time: Number.isFinite(entry.time) ? entry.time : 0,
-      _tabId: Number.isInteger(entry._tabId) && entry._tabId >= 0 ? entry._tabId : null,
+      _tabId: Number.isSafeInteger(entry._tabId) && entry._tabId >= 0 ? entry._tabId : null,
       _cookieStoreId: String(entry._cookieStoreId ?? 'firefox-default').slice(0, 64),
       _truncatedForTransport: true,
       _omittedForTransport: true,

@@ -98,8 +98,11 @@ function enforceHarCeilings() {
 }
 
 function pushHarEntry(entry) {
-  const bytes = new TextEncoder().encode(JSON.stringify(entry)).length;
-  harState.entries.push({ entry, bytes, tabId: entry._tabId ?? null, cookieStoreId: entry._cookieStoreId ?? 'firefox-default' });
+  const safeTabId = Number.isSafeInteger(entry._tabId) && entry._tabId >= 0 ? entry._tabId : null;
+  const safeStoreId = String(entry._cookieStoreId ?? 'firefox-default').slice(0, 64);
+  const normalized = { ...entry, _tabId: safeTabId, _cookieStoreId: safeStoreId };
+  const bytes = new TextEncoder().encode(JSON.stringify(normalized)).length;
+  harState.entries.push({ entry: normalized, bytes, tabId: safeTabId, cookieStoreId: safeStoreId });
   harState.totalBytes += bytes;
   enforceHarCeilings();
 }
@@ -387,8 +390,8 @@ browser.webRequest.onBeforeRequest.addListener(
       endMs: null,
       method: details.method,
       url: details.url,
-      tabId: details.tabId,
-      cookieStoreId: details.cookieStoreId ?? 'firefox-default',
+      tabId: Number.isSafeInteger(details.tabId) && details.tabId >= 0 ? details.tabId : null,
+      cookieStoreId: String(details.cookieStoreId ?? 'firefox-default').slice(0, 64),
       requestHeaders: [],
       responseHeaders: [],
       redirectURL: '',
@@ -925,7 +928,7 @@ async function handleRpc(req) {
         const fixedMarker = (entry) => ({
           startedDateTime: String(entry.startedDateTime ?? '').slice(0, 32),
           time: Number.isFinite(entry.time) ? entry.time : 0,
-          _tabId: Number.isInteger(entry._tabId) && entry._tabId >= 0 ? entry._tabId : null,
+          _tabId: Number.isSafeInteger(entry._tabId) && entry._tabId >= 0 ? entry._tabId : null,
           _cookieStoreId: String(entry._cookieStoreId ?? 'firefox-default').slice(0, 64),
           _truncatedForTransport: true,
           _omittedForTransport: true,

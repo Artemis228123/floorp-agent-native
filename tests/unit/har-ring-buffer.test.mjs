@@ -113,7 +113,7 @@ test('BoundedHarRingBuffer enforces caps, rejects NaN configs, truncates multi-b
   // Adversarial oversized tabId (6,000 chars), MIME type (6,000 chars), URL, + 40 huge headers MUST still stay strictly <= 4096 bytes!
   const advRing = new BoundedHarRingBuffer({ maxEntries: 10, maxTotalBytes: 1024 * 1024, maxBodyBytesPerEntry: 32 * 1024 });
   advRing.record({
-    tabId: 't'.repeat(6000),
+    tabId: Number.MAX_SAFE_INTEGER + 10,
     cookieStoreId: 'firefox-default',
     method: 'GET',
     url: `https://adv.example.test/${'u'.repeat(3000)}`,

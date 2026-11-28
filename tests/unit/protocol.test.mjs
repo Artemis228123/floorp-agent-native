@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { verifySafeAncestorChain } from '../../host/ipc-server.mjs';
 import {
   attachNativeMessagingStreams,
   encodeNativeMessage,
@@ -206,4 +208,62 @@ test('control-char sanitization and header audit scrubbing strip dangerous token
   ]);
   assert.match(scrubbed[0].value, /^\[REDACTED:\d+B\]$/);
   assert.equal(scrubbed[1].value, 'application/json');
+});
+
+test('verifySafeAncestorChain rejects root-owned symlinks whose target path traverses an unsafe intermediate parent', () => {
+  const mkStat = ({ uid = 0, mode = 0o755, dir = true, symlink = false }) => ({
+    uid,
+    mode,
+    isDirectory: () => dir,
+    isSymbolicLink: () => symlink,
+  });
+
+  // /safe/link (root-owned symlink) -> /writable-intermediate/ok-target (0755)
+  // where /writable-intermediate is group-writable 0775 without sticky bit -> MUST reject!
+  const lstats = {
+    '/': mkStat({ uid: 0, mode: 0o755 }),
+    '/safe': mkStat({ uid: 0, mode: 0o755 }),
+    '/safe/link': mkStat({ uid: 0, mode: 0o777, dir: false, symlink: true }),
+    '/writable-intermediate': mkStat({ uid: 0, mode: 0o775 }),
+    '/writable-intermediate/ok-target': mkStat({ uid: 1000, mode: 0o755 }),
+  };
+  const stats = {
+    ...lstats,
+    '/safe/link': mkStat({ uid: 1000, mode: 0o755 }),
+  };
+  const getOrThrow = (map) => (p) => {
+    if (!map[p]) {
+      const e = new Error(`ENOENT: ${p}`);
+      e.code = 'ENOENT';
+      throw e;
+    }
+    return map[p];
+  };
+  assert.throws(
+    () => verifySafeAncestorChain('/safe/link/sockdir', {
+      uid: 1000,
+      pathApi: path.posix,
+      lstatSync: getOrThrow(lstats),
+      statSync: getOrThrow(stats),
+      readlinkSync: () => '/writable-intermediate/ok-target',
+    }),
+    /group\/world-writable without sticky bit/i,
+  );
+
+  // When every intermediate component along the symlink target is root/owner 0755 -> passes cleanly
+  const safeLstats = {
+    ...lstats,
+    '/writable-intermediate': mkStat({ uid: 0, mode: 0o755 }),
+  };
+  const safeStats = {
+    ...stats,
+    '/writable-intermediate': mkStat({ uid: 0, mode: 0o755 }),
+  };
+  verifySafeAncestorChain('/safe/link/sockdir', {
+    uid: 1000,
+    pathApi: path.posix,
+    lstatSync: getOrThrow(safeLstats),
+    statSync: getOrThrow(safeStats),
+    readlinkSync: () => '/writable-intermediate/ok-target',
+  });
 });
