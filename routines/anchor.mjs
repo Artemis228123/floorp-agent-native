@@ -12,7 +12,7 @@
  *  - Zero regex compilation on untrusted user strings (ReDoS-proof glob/path matching)
  */
 
-const ROLE_FAMILIES = Object.freeze({
+const ROLE_FAMILIES = Object.freeze(Object.assign(Object.create(null), {
   button: 'trigger',
   link: 'navigation',
   menuitem: 'trigger',
@@ -27,7 +27,7 @@ const ROLE_FAMILIES = Object.freeze({
   switch: 'toggle',
   radio: 'toggle',
   slider: 'range',
-});
+}));
 
 export const DESTRUCTIVE_LABEL_RE = /\b(delete|remove|purge|destroy|drop|wipe|revoke|terminate|cancel\s+subscription|transfer|wire|pay|charge|purchase|checkout|place\s+order|submit\s+order|confirm\s+payment|force\s+rollback|reset\s+all)\b/i;
 
@@ -177,7 +177,7 @@ export function createSemanticAnchor(node, snapshot = null) {
   };
 }
 
-const UI_VERB_SYNONYMS = Object.freeze({
+const UI_VERB_SYNONYMS = Object.freeze(Object.assign(Object.create(null), {
   retry: 'replay',
   rerun: 'replay',
   reprocess: 'replay',
@@ -192,7 +192,7 @@ const UI_VERB_SYNONYMS = Object.freeze({
   confirm: 'submit',
   close: 'dismiss',
   hide: 'dismiss',
-});
+}));
 
 function canonicalizeToken(tok) {
   return UI_VERB_SYNONYMS[tok] ?? tok;
@@ -227,17 +227,17 @@ function jaccardSimilarity(aList, bList) {
   return union > 0 ? inter / union : 0;
 }
 
-function rolesCompatible(anchorRole, candidateRole, anchorTag, candidateTag) {
+function rolesCompatible(anchorRole, candidateRole) {
+  if (!anchorRole || !candidateRole) return { compatible: false, exact: false };
   if (anchorRole === candidateRole) return { compatible: true, exact: true };
   const famA = ROLE_FAMILIES[anchorRole] ?? anchorRole;
   const famB = ROLE_FAMILIES[candidateRole] ?? candidateRole;
   if (famA === famB) return { compatible: true, exact: false };
-  if (anchorTag && candidateTag && anchorTag === candidateTag) return { compatible: true, exact: false };
   return { compatible: false, exact: false };
 }
 
 function scoreCandidate(anchor, candidate, snapshot) {
-  const roleCheck = rolesCompatible(anchor.role, candidate.role, anchor.tag, candidate.tag);
+  const roleCheck = rolesCompatible(anchor.role, candidate.role);
   if (!roleCheck.compatible) return null;
 
   // Never heal across password <-> non-password boundary
@@ -281,7 +281,8 @@ function scoreCandidate(anchor, candidate, snapshot) {
         : tokenizeLabel(anchor.label);
       const cToks = tokenizeLabel(candidate.label);
       const sim = tokenSimilarity(aToks, cToks);
-      const containsBoost = normCandLabel && (normCandLabel.includes(normAnchorLabel) || normAnchorLabel.includes(normCandLabel))
+      const containsBoost = normAnchorLabel.length >= 4 && normCandLabel.length >= 4
+        && (normCandLabel.includes(normAnchorLabel) || normAnchorLabel.includes(normCandLabel))
         ? 0.82
         : 0;
       const bestLabelSim = Math.max(sim, containsBoost);
@@ -341,6 +342,42 @@ function scoreCandidate(anchor, candidate, snapshot) {
   return { node: candidate, score: normalizedScore, reasons };
 }
 
+export function validateHealedCandidate(step, candidate, options = {}) {
+  const allowHealDestructive = options.allowHealDestructive === true;
+  const isHeal = options.isHeal !== false;
+  if (!candidate || candidate.actionable === false || candidate.hidden || candidate.disabled || candidate.obscuredBy) {
+    return { ok: false, reason: 'Candidate is not actionable' };
+  }
+  const anchor = step.anchor;
+  const roleCheck = rolesCompatible(anchor.role, candidate.role);
+  if (!roleCheck.compatible) {
+    return { ok: false, reason: `Incompatible target role "${candidate.role}" for expected "${anchor.role}"` };
+  }
+  const candPassword = Boolean(candidate.redacted || candidate.inputType === 'password');
+  if (Boolean(anchor.isPassword) !== candPassword) {
+    return { ok: false, reason: 'Refusing to match across password / non-password input boundary' };
+  }
+  const action = step.action;
+  if (action === 'select' && candidate.tag !== 'select' && candidate.role !== 'combobox' && candidate.role !== 'listbox') {
+    return { ok: false, reason: `Action "select" requires a combobox/select control, not "${candidate.role}"` };
+  }
+  if (action === 'fill' && !['textbox', 'searchbox', 'spinbutton'].includes(candidate.role)) {
+    return { ok: false, reason: `Action "fill" requires a text input control, not "${candidate.role}"` };
+  }
+  if ((action === 'check' || action === 'uncheck') && !['checkbox', 'switch', 'radio'].includes(candidate.role)) {
+    return { ok: false, reason: `Action "${action}" requires a toggle/checkbox control, not "${candidate.role}"` };
+  }
+  const candDestructive = isDestructiveLabel(candidate.label);
+  if (isHeal) {
+    if ((anchor.destructive || candDestructive) && !allowHealDestructive) {
+      return { ok: false, destructiveBlocked: true, reason: `Refusing self-heal onto destructive control "${candidate.label}" without allowHealDestructive === true` };
+    }
+  } else if (!anchor.destructive && candDestructive && !allowHealDestructive) {
+    return { ok: false, destructiveBlocked: true, reason: `Refusing execution on newly destructive target "${candidate.label}" without allowHealDestructive === true` };
+  }
+  return { ok: true };
+}
+
 /**
  * Resolve a step's semantic anchor against a live ARIA snapshot.
  * Returns one of:
@@ -357,31 +394,65 @@ export function resolveSemanticAnchor(anchor, snapshot, options = {}) {
   const ambiguityMargin = typeof options.ambiguityMargin === 'number' && Number.isFinite(options.ambiguityMargin)
     ? Math.min(0.5, Math.max(0.01, options.ambiguityMargin))
     : 0.12;
-  const allowHealDestructive = Boolean(options.allowHealDestructive);
+  // Strict boolean check: string "false" must NEVER grant destructive override!
+  const allowHealDestructive = options.allowHealDestructive === true;
 
   const nodes = Array.isArray(snapshot?.nodes) ? snapshot.nodes : [];
   const actionableNodes = nodes.filter(n => n.actionable !== false && !n.hidden && !n.disabled && !n.obscuredBy);
 
-  // Tier 0: Exact semantic match (role + normalized label + name + hrefPath)
+  // Tier 0: Exact semantic match REQUIRES identifying evidence beyond bare role
   const normAnchorLabel = normalizeText(anchor.label);
-  const exactMatches = actionableNodes.filter((n) => {
-    if (String(n.role ?? '').toLowerCase() !== anchor.role) return false;
-    if (Boolean(anchor.isPassword) !== Boolean(n.redacted || n.inputType === 'password')) return false;
-    if (normAnchorLabel && normalizeText(n.label) !== normAnchorLabel) return false;
-    if (anchor.name && String(n.name ?? '').toLowerCase() !== anchor.name.toLowerCase()) return false;
-    if (anchor.hrefPath && extractHrefPath(n.href ?? '') !== anchor.hrefPath) return false;
-    return true;
-  });
+  const hasIdentifyingEvidence = Boolean(normAnchorLabel || anchor.name || anchor.hrefPath);
+  if (hasIdentifyingEvidence) {
+    const exactMatches = actionableNodes.filter((n) => {
+      if (String(n.role ?? '').toLowerCase() !== anchor.role) return false;
+      if (Boolean(anchor.isPassword) !== Boolean(n.redacted || n.inputType === 'password')) return false;
+      if (normAnchorLabel && normalizeText(n.label) !== normAnchorLabel) return false;
+      if (anchor.name && String(n.name ?? '').toLowerCase() !== anchor.name.toLowerCase()) return false;
+      if (anchor.hrefPath && extractHrefPath(n.href ?? '') !== anchor.hrefPath) return false;
+      return true;
+    });
 
-  if (exactMatches.length === 1) {
-    return {
-      status: 'exact',
-      tier: 0,
-      node: exactMatches[0],
-      confidence: 1,
-      margin: 1,
-      reasons: ['exact-semantic-match'],
-    };
+    if (exactMatches.length === 1) {
+      const matched = exactMatches[0];
+      // Treat a newly destructive target (when anchor was not destructive) as a guarded change!
+      if (!anchor.destructive && isDestructiveLabel(matched.label) && !allowHealDestructive) {
+        return {
+          status: 'destructive_blocked',
+          candidate: matched,
+          confidence: 1,
+          margin: 1,
+          reason: `Refusing execution on newly destructive target "${matched.label}" without allowHealDestructive === true`,
+        };
+      }
+      return {
+        status: 'exact',
+        tier: 0,
+        node: matched,
+        confidence: 1,
+        margin: 1,
+        reasons: ['exact-semantic-match'],
+      };
+    }
+
+    if (exactMatches.length > 1) {
+      if ((anchor.destructive || exactMatches.some(m => isDestructiveLabel(m.label))) && !allowHealDestructive) {
+        return {
+          status: 'destructive_blocked',
+          candidate: exactMatches[0],
+          confidence: 1,
+          margin: 0,
+          reason: `Multiple exact destructive controls (${exactMatches.length}) matched "${anchor.label}"; refusing to guess`,
+        };
+      }
+      return {
+        status: 'ambiguous',
+        confidence: 1,
+        margin: 0,
+        candidates: exactMatches.slice(0, 3).map(m => ({ ref: m.ref, role: m.role, label: m.label, score: 1 })),
+        reason: `Ambiguous exact match: ${exactMatches.length} actionable controls matched (${anchor.role} "${anchor.label}")`,
+      };
+    }
   }
 
   // Tier 1: Weighted multi-signal heuristic self-healing across actionable nodes

@@ -1,31 +1,52 @@
 /**
  * Bounded Action Trace Recorder, Automatic Pattern Miner, & Routine Compiler.
  *
- * Powers "automation of automations":
- *  1. Observes live agent actions (`tabs.navigate`, `page.act`, `page.read`, `har.export`)
- *     inside a bounded ring buffer (zero unbounded growth, automatic password redaction!).
- *  2. Supports explicit recording sessions (`recordStart` -> `recordStop` -> auto-compile).
- *  3. Mines passive action traces for repeated workflows on the same origin/path signature
- *     across >= 2 runs, automatically parameterizing varying `fill`/`select` inputs
- *     (`{{param1}}`) and proposing ready-to-compile zero-LLM routines (`suggest()`).
+ * Security & Correctness Invariants:
+ *  - Scrubs password `fill` values AND suppresses printable `pressKey` characters on password controls
+ *    before inserting events into passive ring OR active recording buffers.
+ *  - Records metadata-only `read` and `harExport` steps (zero response bodies or headers).
+ *  - Partitions passive trace streams strictly by `(cookieStoreId, tabId)` when mining repeated
+ *    workflows (`suggestRoutines`), and includes container + per-step URL pattern in grouping keys
+ *    so events from different tabs or containers can NEVER merge into one routine proposal.
  */
 
 import { clampFiniteInt } from '../protocol/schema.mjs';
 import { createSemanticAnchor, generalizeUrlPattern, normalizeText } from './anchor.mjs';
+import { NON_TEXT_CONTROL_KEYS } from './store.mjs';
 
 const MAX_PASSIVE_EVENTS = 400;
 const MAX_ACTIVE_RECORDING_STEPS = 50;
+const SENSITIVE_QUERY_PARAM_RE = /(?:^|[_-])(token|key|secret|password|passwd|auth|code|session|sig|signature|apikey|jwt)$/i;
+
+function scrubUrlQuery(rawUrl) {
+  if (!rawUrl) return '';
+  const str = String(rawUrl).slice(0, 512);
+  try {
+    const u = new URL(str);
+    let mutated = false;
+    for (const k of [...u.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_PARAM_RE.test(k)) {
+        u.searchParams.delete(k);
+        mutated = true;
+      }
+    }
+    return mutated ? u.toString().slice(0, 512) : str;
+  } catch {
+    return str;
+  }
+}
 
 function signatureForEvent(ev) {
-  if (ev.kind === 'navigate') return `nav:${generalizeUrlPattern(ev.url)}`;
+  const pat = ev.urlPattern || '';
+  if (ev.kind === 'navigate') return `nav:${pat}`;
   if (ev.kind === 'act') {
-    if (ev.action === 'scroll') return 'act:scroll';
+    if (ev.action === 'scroll') return `${pat}:act:scroll`;
     const role = ev.anchor?.role ?? '';
     const label = normalizeText(ev.anchor?.label ?? '').slice(0, 48);
     const name = (ev.anchor?.name ?? '').toLowerCase();
-    return `act:${ev.action}:${role}:${name || label}`;
+    return `${pat}:act:${ev.action}:${role}:${name || label}`;
   }
-  return ev.kind;
+  return `${pat}:${ev.kind}`;
 }
 
 function deriveParamName(anchor, fallbackIndex) {
@@ -40,9 +61,11 @@ function deriveParamName(anchor, fallbackIndex) {
 
 export class RoutineTraceCompiler {
   #maxPassiveEvents;
-  #passiveEvents = []; // Bounded ring of observed events
+  #passiveEvents = [];
   #passiveHead = 0;
-  #activeRecording = null; // { id, name, tabId, cookieStoreId, startedAt, events: [] }
+  #traceEpoch = 0;
+  #suggestCache = null; // { key, epoch, result }
+  #activeRecording = null;
   #nextRecordingIdx = 1;
 
   constructor(options = {}) {
@@ -53,14 +76,16 @@ export class RoutineTraceCompiler {
     return Boolean(this.#activeRecording);
   }
 
-  startRecording(options = {}) {
+  startRecording(options = {}, allowedContainers = null) {
     const id = String(options.id ?? `rec-${this.#nextRecordingIdx++}`).replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64);
+    const allowedSet = Array.isArray(allowedContainers) ? new Set(allowedContainers) : null;
     this.#activeRecording = {
       id,
       name: String(options.name ?? id).slice(0, 120),
       description: String(options.description ?? '').slice(0, 280),
       tabId: Number.isInteger(options.tabId) ? options.tabId : null,
       cookieStoreId: options.cookieStoreId ? String(options.cookieStoreId).slice(0, 64) : null,
+      allowedContainers: allowedSet,
       startedAt: new Date().toISOString(),
       events: [],
     };
@@ -69,54 +94,73 @@ export class RoutineTraceCompiler {
       id: this.#activeRecording.id,
       name: this.#activeRecording.name,
       tabId: this.#activeRecording.tabId,
+      cookieStoreId: this.#activeRecording.cookieStoreId,
     };
   }
 
-  stopRecording() {
+  stopRecording(allowedContainers = null) {
     if (!this.#activeRecording) {
       return { recording: false, compiled: null, stepCount: 0 };
     }
     const rec = this.#activeRecording;
     this.#activeRecording = null;
-    if (rec.events.length === 0) {
+    const allowedSet = Array.isArray(allowedContainers) ? new Set(allowedContainers) : rec.allowedContainers;
+    const filteredEvents = allowedSet
+      ? rec.events.filter(ev => allowedSet.has(ev.cookieStoreId))
+      : rec.events;
+    if (filteredEvents.length === 0) {
       return { recording: false, compiled: null, stepCount: 0 };
     }
-    const compiled = this.compileEvents(rec.events, {
+    const effectiveStoreId = rec.cookieStoreId ?? filteredEvents[0]?.cookieStoreId ?? (allowedContainers?.[0] ?? null);
+    const compiled = this.compileEvents(filteredEvents, {
       id: rec.id,
       name: rec.name,
-      description: rec.description || `Recorded ${rec.events.length}-step workflow`,
-      cookieStoreId: rec.cookieStoreId,
+      description: rec.description || `Recorded ${filteredEvents.length}-step workflow`,
+      cookieStoreId: effectiveStoreId,
     });
     return { recording: false, compiled, stepCount: compiled.steps.length };
   }
 
   /**
    * Observe a completed browser action (from simulator OR live bridge).
-   * Password values are NEVER stored — automatically converted to parameterized `secret` input.
+   * Password values AND printable keys typed into password controls are suppressed on ingestion.
    */
   observeEvent(raw) {
     if (!raw || !raw.kind) return;
-    const isPassword = Boolean(raw.redacted || raw.node?.redacted || raw.node?.inputType === 'password');
-    const anchor = raw.node ? createSemanticAnchor(raw.node, raw.snapshot ?? null) : (raw.anchor ?? null);
+    const isPassword = Boolean(raw.redacted || raw.sensitive || raw.node?.redacted || raw.node?.inputType === 'password' || raw.anchor?.isPassword);
 
+    // Suppress printable keystrokes on password controls BEFORE inserting into any trace buffer!
+    let safeKey;
+    if (raw.key !== undefined) {
+      const k = String(raw.key).slice(0, 32);
+      if (isPassword && !NON_TEXT_CONTROL_KEYS.has(k)) {
+        // Convert sensitive printable keystrokes into a redacted parameterized entry or drop
+        return;
+      }
+      safeKey = k;
+    }
+
+    const anchor = raw.node ? createSemanticAnchor(raw.node, raw.snapshot ?? null) : (raw.anchor ?? null);
+    if (anchor && isPassword) anchor.isPassword = true;
+
+    const safeUrl = raw.url ? scrubUrlQuery(raw.url) : '';
     const ev = {
       ts: Date.now(),
       tabId: Number.isInteger(raw.tabId) ? raw.tabId : null,
       cookieStoreId: raw.cookieStoreId ? String(raw.cookieStoreId).slice(0, 64) : 'firefox-default',
-      url: raw.url ? String(raw.url).slice(0, 512) : '',
-      urlPattern: raw.url ? generalizeUrlPattern(raw.url) : '',
+      url: safeUrl,
+      urlPattern: safeUrl ? generalizeUrlPattern(safeUrl) : '',
       kind: String(raw.kind),
       ...(raw.action ? { action: String(raw.action) } : {}),
       ...(anchor ? { anchor } : {}),
       ...(raw.deltaY !== undefined ? { deltaY: raw.deltaY } : {}),
-      ...(raw.key !== undefined ? { key: String(raw.key).slice(0, 32) } : {}),
-      // SECURITY: scrub password input values immediately on ingestion!
+      ...(safeKey !== undefined ? { key: safeKey } : {}),
       ...(!isPassword && raw.value !== undefined ? { value: String(raw.value).slice(0, 256) } : {}),
       ...(isPassword ? { redacted: true } : {}),
     };
 
-    // Store in bounded passive trace ring
     this.#passiveEvents.push(ev);
+    this.#traceEpoch++;
     const activeLen = this.#passiveEvents.length - this.#passiveHead;
     if (activeLen > this.#maxPassiveEvents) {
       this.#passiveEvents[this.#passiveHead] = undefined;
@@ -127,21 +171,16 @@ export class RoutineTraceCompiler {
       }
     }
 
-    // Also append to active explicit recording if matching tab/container filter
     if (this.#activeRecording && this.#activeRecording.events.length < MAX_ACTIVE_RECORDING_STEPS) {
       const matchesTab = this.#activeRecording.tabId === null || ev.tabId === this.#activeRecording.tabId;
       const matchesStore = !this.#activeRecording.cookieStoreId || ev.cookieStoreId === this.#activeRecording.cookieStoreId;
-      if (matchesTab && matchesStore) {
+      const matchesScope = !this.#activeRecording.allowedContainers || this.#activeRecording.allowedContainers.has(ev.cookieStoreId);
+      if (matchesTab && matchesStore && matchesScope) {
         this.#activeRecording.events.push(ev);
       }
     }
   }
 
-  /**
-   * Compile a sequence of observed events into a portable, parameterized routine definition.
-   * When multiple occurrences (`variants`) are provided, any `fill`/`select` step whose value
-   * varied across runs is automatically parameterized (`valueParam: "<name>"`).
-   */
   compileEvents(events, options = {}) {
     const variants = Array.isArray(options.variants) ? options.variants : [events];
     const usedParams = new Set();
@@ -156,19 +195,25 @@ export class RoutineTraceCompiler {
         steps.push({ id: `s${steps.length + 1}`, kind: 'navigate', url: ev.url });
       } else if (ev.kind === 'act') {
         if (ev.action === 'scroll') {
-          steps.push({ id: `s${steps.length + 1}`, kind: 'act', action: 'scroll', deltaY: ev.deltaY ?? 480 });
+          steps.push({
+            id: `s${steps.length + 1}`,
+            kind: 'act',
+            action: 'scroll',
+            deltaY: ev.deltaY ?? 480,
+            ...(ev.urlPattern ? { urlPattern: ev.urlPattern } : {}),
+          });
         } else if (ev.anchor) {
           const step = {
             id: `s${steps.length + 1}`,
             kind: 'act',
             action: ev.action,
             anchor: structuredClone(ev.anchor),
+            ...(ev.urlPattern ? { urlPattern: ev.urlPattern } : {}),
           };
           if (ev.action === 'fill' || ev.action === 'select') {
             if (ev.redacted || ev.anchor.isPassword) {
               step.valueParam = 'secret';
             } else {
-              // Check if values differed across repeated runs -> auto-parameterize!
               const vals = new Set(variants.map(v => v[i]?.value).filter(x => x !== undefined));
               if (vals.size > 1 || options.parameterizeAllInputs) {
                 let pname = deriveParamName(ev.anchor, steps.length + 1);
@@ -181,14 +226,30 @@ export class RoutineTraceCompiler {
               }
             }
           } else if (ev.action === 'pressKey') {
-            step.key = ev.key ?? 'Enter';
+            const k = ev.key ?? 'Enter';
+            if ((ev.redacted || ev.anchor.isPassword) && !NON_TEXT_CONTROL_KEYS.has(k)) {
+              continue;
+            }
+            step.key = k;
           }
           steps.push(step);
         }
       } else if (ev.kind === 'read') {
-        steps.push({ id: `s${steps.length + 1}`, kind: 'read', maxChars: 12_000, outputKey: `read_${steps.length + 1}` });
+        steps.push({
+          id: `s${steps.length + 1}`,
+          kind: 'read',
+          maxChars: 12_000,
+          outputKey: `read_${steps.length + 1}`,
+          ...(ev.urlPattern ? { urlPattern: ev.urlPattern } : {}),
+        });
       } else if (ev.kind === 'harExport') {
-        steps.push({ id: `s${steps.length + 1}`, kind: 'harExport', scrubSecrets: true, outputKey: `har_${steps.length + 1}` });
+        steps.push({
+          id: `s${steps.length + 1}`,
+          kind: 'harExport',
+          scrubSecrets: true,
+          outputKey: `har_${steps.length + 1}`,
+          ...(ev.urlPattern ? { urlPattern: ev.urlPattern } : {}),
+        });
       }
     }
 
@@ -204,43 +265,57 @@ export class RoutineTraceCompiler {
   }
 
   /**
-   * Mine the passive trace buffer for recurring multi-step action patterns (length 2..8)
-   * that occurred >= `minOccurrences` times on the same generalized URL pattern.
-   * Returns ready-to-save compiled routine proposals with auto-parameterized inputs!
+   * Mine repeated workflows strictly WITHIN individual `(cookieStoreId, tabId)` streams,
+   * grouping identical `(cookieStoreId, per-step urlPattern + action signature)` sequences
+   * across >= `minOccurrences` distinct non-overlapping runs!
    */
   suggestRoutines(options = {}) {
     const minOccurrences = clampFiniteInt(options.minOccurrences, 2, 2, 20, 'minOccurrences');
     const minSteps = clampFiniteInt(options.minSteps, 2, 2, 8, 'minSteps');
     const maxSuggestions = clampFiniteInt(options.maxSuggestions, 5, 1, 20, 'maxSuggestions');
     const allowedContainerIds = Array.isArray(options.allowedContainerIds) ? new Set(options.allowedContainerIds) : null;
+    const cacheKey = `${minOccurrences}|${minSteps}|${maxSuggestions}|${allowedContainerIds ? [...allowedContainerIds].sort().join(',') : '*'}`;
+    if (this.#suggestCache && this.#suggestCache.epoch === this.#traceEpoch && this.#suggestCache.key === cacheKey) {
+      return structuredClone(this.#suggestCache.result);
+    }
 
-    const events = [];
+    // Partition events strictly by (cookieStoreId, tabId) so unrelated tabs NEVER blend into one window!
+    const streams = new Map(); // `${cookieStoreId}::${tabId}` -> event[]
     for (let i = this.#passiveHead; i < this.#passiveEvents.length; i++) {
       const ev = this.#passiveEvents[i];
       if (!ev) continue;
       if (allowedContainerIds && !allowedContainerIds.has(ev.cookieStoreId)) continue;
-      events.push(ev);
+      const streamKey = `${ev.cookieStoreId}::${ev.tabId ?? 'none'}`;
+      let arr = streams.get(streamKey);
+      if (!arr) {
+        arr = [];
+        streams.set(streamKey, arr);
+      }
+      arr.push(ev);
     }
 
-    // Group contiguous n-grams (preferring longer sequences first) by normalized action signature
-    const candidates = new Map(); // sigKey -> { urlPattern, length, occurrences: [sliceEvents[]] }
-    const maxLen = Math.min(8, Math.floor(events.length / minOccurrences));
+    const candidates = new Map(); // sigKey -> { sig, cookieStoreId, urlPattern, length, occurrences: [] }
+    for (const [streamKey, streamEvents] of streams.entries()) {
+      const maxLen = Math.min(8, streamEvents.length);
+      for (let len = maxLen; len >= minSteps; len--) {
+        const lastIdxBySig = new Map();
+        for (let start = 0; start <= streamEvents.length - len; start++) {
+          const slice = streamEvents.slice(start, start + len);
+          const storeId = slice[0].cookieStoreId;
+          const urlPat = slice[0].urlPattern || '';
+          const stepSig = slice.map(signatureForEvent).join(' -> ');
+          const sig = `${storeId}||${stepSig}`;
+          const prevStart = lastIdxBySig.get(sig);
+          if (prevStart !== undefined && start < prevStart + len) continue; // Non-overlapping within stream
+          lastIdxBySig.set(sig, start);
 
-    for (let len = maxLen; len >= minSteps; len--) {
-      for (let start = 0; start <= events.length - len; start++) {
-        const slice = events.slice(start, start + len);
-        const urlPat = slice[0].urlPattern || '';
-        const sig = `${urlPat}||${slice.map(signatureForEvent).join(' -> ')}`;
-        let bucket = candidates.get(sig);
-        if (!bucket) {
-          bucket = { sig, urlPattern: urlPat, length: len, indices: [], occurrences: [] };
-          candidates.set(sig, bucket);
-        }
-        // Only count non-overlapping occurrences!
-        const lastStart = bucket.indices[bucket.indices.length - 1];
-        if (lastStart === undefined || start >= lastStart + len) {
-          bucket.indices.push(start);
+          let bucket = candidates.get(sig);
+          if (!bucket) {
+            bucket = { sig, stepSig, cookieStoreId: storeId, urlPattern: urlPat, length: len, occurrences: [], streamsSeen: new Set() };
+            candidates.set(sig, bucket);
+          }
           bucket.occurrences.push(slice);
+          bucket.streamsSeen.add(streamKey);
         }
       }
     }
@@ -249,23 +324,22 @@ export class RoutineTraceCompiler {
       .filter(b => b.occurrences.length >= minOccurrences)
       .sort((a, b) => (b.length * b.occurrences.length) - (a.length * a.occurrences.length));
 
-    // Suppress sub-sequences already covered by a higher-ranked longer suggestion
     const chosenSigs = [];
     const suggestions = [];
     for (const item of qualified) {
       if (suggestions.length >= maxSuggestions) break;
-      const stepSeq = item.sig.split('||')[1] ?? '';
-      if (chosenSigs.some(prev => prev.includes(stepSeq))) continue;
-      chosenSigs.push(stepSeq);
+      const dedupeKey = `${item.cookieStoreId}||${item.stepSig}`;
+      if (chosenSigs.some(prev => prev.startsWith(`${item.cookieStoreId}||`) && prev.includes(item.stepSig))) continue;
+      chosenSigs.push(dedupeKey);
 
       const first = item.occurrences[0];
       const slugBase = (item.urlPattern.replace(/^https?:\/\//, '').replace(/[^a-zA-Z0-9]+/g, '-').slice(0, 28) || 'site').replace(/^-|-$/g, '');
       const proposed = this.compileEvents(first, {
         id: `auto-${slugBase}-${suggestions.length + 1}`,
         name: `Auto-detected ${item.length}-step workflow on ${item.urlPattern || 'page'}`,
-        description: `Detected ${item.occurrences.length} repeated executions; inputs that varied across runs were auto-parameterized.`,
+        description: `Detected ${item.occurrences.length} repeated executions in ${item.cookieStoreId}; varying inputs auto-parameterized.`,
         urlPattern: item.urlPattern,
-        cookieStoreId: first[0]?.cookieStoreId ?? null,
+        cookieStoreId: item.cookieStoreId,
         variants: item.occurrences,
       });
 
@@ -276,12 +350,14 @@ export class RoutineTraceCompiler {
       suggestions.push({
         occurrences: item.occurrences.length,
         stepCount: item.length,
+        cookieStoreId: item.cookieStoreId,
         urlPattern: item.urlPattern,
         estimatedTokensSavedPerRun: item.length * 420,
         parameterizedArgs,
         proposedRoutine: proposed,
       });
     }
+    this.#suggestCache = { key: cacheKey, epoch: this.#traceEpoch, result: structuredClone(suggestions) };
     return suggestions;
   }
 

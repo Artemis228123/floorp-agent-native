@@ -1,16 +1,31 @@
 /**
- * Bounded Procedural Routine Store with Versioned Self-Heal Revision History & Rollback.
+ * Bounded Procedural Routine Store with Versioned Self-Heal Revision History,
+ * Optimistic Concurrency Patching, & Owner-Private Exclusive Atomic Persistence.
  *
  * Security & Memory Invariants:
- *  - Prototype-safe Map storage (never indexes plain objects with untrusted routine IDs)
+ *  - Prototype-safe Map storage & canonical ID resolution (`canonicalRoutineId`)
  *  - Hard caps: maxRoutines (100), maxStepsPerRoutine (50), maxRevisionsPerRoutine (10)
- *  - Strictly rejects or scrubs literal secret values on password steps before storing/persisting
- *  - Zero implicit disk writes; optional explicit `filePath` uses atomic temp+rename persistence
+ *  - Strictly rejects or scrubs literal secret values & printable keys on password steps
+ *  - Zero implicit disk writes; optional explicit `filePath` uses exclusive lockfile +
+ *    generation conflict check + O_CREAT|O_EXCL 0o600 temp file write + atomic rename
+ *  - Restores full version, bounded revision history, and telemetry cleanly on reload
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
-import { clampFiniteInt } from '../protocol/schema.mjs';
+import { clampFiniteInt, ERROR_CODES } from '../protocol/schema.mjs';
 import { isDestructiveLabel } from './anchor.mjs';
 
 export const MAX_ROUTINES = 100;
@@ -19,11 +34,26 @@ export const MAX_REVISIONS_PER_ROUTINE = 10;
 
 const VALID_STEP_KINDS = new Set(['navigate', 'act', 'waitFor', 'read', 'snapshot', 'harExport', 'assert']);
 const VALID_ACT_TYPES = new Set(['click', 'fill', 'select', 'check', 'uncheck', 'pressKey', 'scroll']);
+export const NON_TEXT_CONTROL_KEYS = new Set([
+  'Enter', 'Tab', 'Escape', 'Backspace', 'Delete',
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+  'Home', 'End', 'PageUp', 'PageDown',
+]);
 
-function sanitizeId(rawId) {
+const FORBIDDEN_IDENTIFIERS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function canonicalRoutineId(rawId) {
   const clean = String(rawId ?? '').trim().replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64);
-  if (!clean || clean === '__proto__' || clean === 'constructor' || clean === 'prototype') {
+  if (!clean || FORBIDDEN_IDENTIFIERS.has(clean)) {
     throw new TypeError(`Invalid routine id: "${String(rawId ?? '')}"`);
+  }
+  return clean;
+}
+
+function sanitizeIdentifier(raw, maxLen, fieldName) {
+  const clean = String(raw ?? '').trim().slice(0, maxLen);
+  if (!clean || FORBIDDEN_IDENTIFIERS.has(clean)) {
+    throw new TypeError(`Invalid ${fieldName}: "${String(raw ?? '')}"`);
   }
   return clean;
 }
@@ -40,6 +70,8 @@ function sanitizeStep(rawStep, index) {
     id: String(rawStep.id ?? `s${index + 1}`).slice(0, 32),
     kind,
   };
+  if (rawStep.urlPattern) step.urlPattern = String(rawStep.urlPattern).slice(0, 256);
+  if (rawStep.allowCrossOrigin === true) step.allowCrossOrigin = true;
 
   if (kind === 'navigate') {
     step.url = String(rawStep.url ?? '').slice(0, 512);
@@ -68,30 +100,34 @@ function sanitizeStep(rawStep, index) {
         inputType: String(a.inputType ?? '').toLowerCase().slice(0, 32),
         headings: Array.isArray(a.headings) ? a.headings.slice(0, 3).map(h => String(h).slice(0, 64)) : [],
         neighbors: Array.isArray(a.neighbors) ? a.neighbors.slice(0, 4).map(n => String(n).slice(0, 48)) : [],
-        destructive: Boolean(a.destructive ?? isDestructiveLabel(a.label)),
+        destructive: Boolean(a.destructive) || isDestructiveLabel(a.label),
         isPassword,
       };
-      // SECURITY: Never store raw secret strings on password steps! Force runtime param placeholder.
+      // SECURITY: Never store literal secret values OR printable keys on password steps!
       if (action === 'fill') {
         if (isPassword) {
           step.valueParam = typeof rawStep.valueParam === 'string' && rawStep.valueParam.trim()
-            ? rawStep.valueParam.trim().slice(0, 48)
+            ? sanitizeIdentifier(rawStep.valueParam, 48, 'valueParam')
             : 'secret';
         } else if (typeof rawStep.valueParam === 'string' && rawStep.valueParam.trim()) {
-          step.valueParam = rawStep.valueParam.trim().slice(0, 48);
+          step.valueParam = sanitizeIdentifier(rawStep.valueParam, 48, 'valueParam');
           if (rawStep.defaultValue !== undefined) step.defaultValue = String(rawStep.defaultValue).slice(0, 256);
         } else if (rawStep.value !== undefined) {
           step.value = String(rawStep.value).slice(0, 512);
         }
       } else if (action === 'select') {
         if (typeof rawStep.valueParam === 'string' && rawStep.valueParam.trim()) {
-          step.valueParam = rawStep.valueParam.trim().slice(0, 48);
+          step.valueParam = sanitizeIdentifier(rawStep.valueParam, 48, 'valueParam');
           if (rawStep.defaultValue !== undefined) step.defaultValue = String(rawStep.defaultValue).slice(0, 128);
         } else if (rawStep.value !== undefined) {
           step.value = String(rawStep.value).slice(0, 256);
         }
       } else if (action === 'pressKey') {
-        step.key = String(rawStep.key ?? 'Enter').slice(0, 32);
+        const k = String(rawStep.key ?? 'Enter').slice(0, 32);
+        if (isPassword && !NON_TEXT_CONTROL_KEYS.has(k)) {
+          throw new TypeError(`Refusing to persist printable key on password step ${index}; use fill with valueParam instead`);
+        }
+        step.key = k;
       }
     }
   } else if (kind === 'waitFor') {
@@ -106,14 +142,14 @@ function sanitizeStep(rawStep, index) {
     }
   } else if (kind === 'read') {
     step.maxChars = clampFiniteInt(rawStep.maxChars, 12_000, 128, 64_000, 'maxChars');
-    if (rawStep.outputKey) step.outputKey = String(rawStep.outputKey).slice(0, 48);
+    if (rawStep.outputKey) step.outputKey = sanitizeIdentifier(rawStep.outputKey, 48, 'outputKey');
   } else if (kind === 'snapshot') {
     step.maxNodes = clampFiniteInt(rawStep.maxNodes, 200, 1, 500, 'maxNodes');
-    if (rawStep.outputKey) step.outputKey = String(rawStep.outputKey).slice(0, 48);
+    if (rawStep.outputKey) step.outputKey = sanitizeIdentifier(rawStep.outputKey, 48, 'outputKey');
   } else if (kind === 'harExport') {
-    step.scrubSecrets = rawStep.scrubSecrets !== false; // Default scrubbed!
+    step.scrubSecrets = rawStep.scrubSecrets !== false;
     step.maxBytes = clampFiniteInt(rawStep.maxBytes, 128 * 1024, 4096, 900 * 1024, 'maxBytes');
-    if (rawStep.outputKey) step.outputKey = String(rawStep.outputKey).slice(0, 48);
+    if (rawStep.outputKey) step.outputKey = sanitizeIdentifier(rawStep.outputKey, 48, 'outputKey');
   } else if (kind === 'assert') {
     if (rawStep.urlContains) step.urlContains = String(rawStep.urlContains).slice(0, 200);
     if (rawStep.textContains) step.textContains = String(rawStep.textContains).slice(0, 160);
@@ -135,6 +171,7 @@ export class BoundedRoutineStore {
   #maxSteps;
   #maxRevisions;
   #filePath;
+  #diskGeneration = 0;
   #routines = new Map(); // id -> routineRecord
 
   constructor(options = {}) {
@@ -148,39 +185,127 @@ export class BoundedRoutineStore {
   }
 
   #loadFromDisk() {
-    try {
-      const parsed = JSON.parse(readFileSync(this.#filePath, 'utf8'));
-      const list = Array.isArray(parsed?.routines) ? parsed.routines : [];
-      for (const item of list.slice(0, this.#maxRoutines)) {
-        try {
-          this.save(item, { skipPersist: true, reason: 'disk-load' });
-        } catch {
-          // Skip invalid entry on load
+    if (lstatSync(this.#filePath).isSymbolicLink()) {
+      throw new Error(`Refusing to load routines file through symbolic link: ${this.#filePath}`);
+    }
+    const parsed = JSON.parse(readFileSync(this.#filePath, 'utf8'));
+    this.#diskGeneration = Number.isSafeInteger(parsed?.generation) && parsed.generation >= 0 ? parsed.generation : 0;
+    const list = Array.isArray(parsed?.routines) ? parsed.routines : [];
+    for (const item of list.slice(0, this.#maxRoutines)) {
+      try {
+        const id = canonicalRoutineId(item.id);
+        const rawSteps = Array.isArray(item.steps) ? item.steps : [];
+        if (rawSteps.length === 0 || rawSteps.length > this.#maxSteps) continue;
+        const steps = rawSteps.map((s, i) => sanitizeStep(s, i));
+        const revisions = [];
+        if (Array.isArray(item.revisions)) {
+          for (const rev of item.revisions.slice(-this.#maxRevisions)) {
+            if (!Array.isArray(rev?.steps) || rev.steps.length === 0 || rev.steps.length > this.#maxSteps) continue;
+            revisions.push({
+              version: clampFiniteInt(rev.version, 1, 1, 1_000_000, 'rev.version'),
+              savedAt: String(rev.savedAt ?? new Date().toISOString()).slice(0, 64),
+              reason: String(rev.reason ?? 'restored').slice(0, 160),
+              steps: rev.steps.map((s, i) => sanitizeStep(s, i)),
+            });
+          }
         }
+        const st = item.stats ?? {};
+        const record = {
+          id,
+          name: String(item.name ?? id).trim().slice(0, 120),
+          description: String(item.description ?? '').slice(0, 280),
+          urlPattern: String(item.urlPattern ?? '').slice(0, 256),
+          cookieStoreId: item.cookieStoreId ? String(item.cookieStoreId).slice(0, 64) : null,
+          version: clampFiniteInt(item.version, 1, 1, 1_000_000, 'version'),
+          createdAt: String(item.createdAt ?? new Date().toISOString()).slice(0, 64),
+          updatedAt: String(item.updatedAt ?? new Date().toISOString()).slice(0, 64),
+          steps,
+          revisions,
+          stats: {
+            runsTotal: clampFiniteInt(st.runsTotal, 0, 0, 1_000_000_000, 'runsTotal'),
+            runsSucceeded: clampFiniteInt(st.runsSucceeded, 0, 0, 1_000_000_000, 'runsSucceeded'),
+            healsTotal: clampFiniteInt(st.healsTotal, 0, 0, 1_000_000_000, 'healsTotal'),
+            tokensSavedTotal: clampFiniteInt(st.tokensSavedTotal, 0, 0, 1_000_000_000, 'tokensSavedTotal'),
+            llmTurnsAvoidedTotal: clampFiniteInt(st.llmTurnsAvoidedTotal, 0, 0, 1_000_000_000, 'llmTurnsAvoidedTotal'),
+            lastRunAt: st.lastRunAt ? String(st.lastRunAt).slice(0, 64) : null,
+          },
+        };
+        this.#routines.set(id, record);
+      } catch {
+        // Skip corrupt individual record on load
       }
-    } catch {
-      // Ignore corrupt/unreadable optional persistence file
     }
   }
 
   #persistToDisk() {
     if (!this.#filePath) return;
-    mkdirSync(path.dirname(this.#filePath), { recursive: true });
-    const tmp = `${this.#filePath}.${process.pid}.tmp`;
-    const payload = JSON.stringify({
-      version: '1.3.0',
-      updatedAt: new Date().toISOString(),
-      routines: [...this.#routines.values()],
-    }, null, 2);
-    writeFileSync(tmp, payload, 'utf8');
-    renameSync(tmp, this.#filePath);
+    const dir = path.dirname(this.#filePath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (existsSync(this.#filePath) && lstatSync(this.#filePath).isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symbolic link routines file: ${this.#filePath}`);
+    }
+
+    // Exclusive lockfile + generation check prevents silent lost updates between two processes
+    const lockPath = `${this.#filePath}.lock`;
+    let lockFd = null;
+    try {
+      lockFd = openSync(lockPath, 'wx', 0o600);
+    } catch (lockErr) {
+      throw new Error(`Routines file is locked by another writer (${lockPath}): ${lockErr.message}`);
+    }
+
+    const tmpPath = `${this.#filePath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+    let tmpFd = null;
+    try {
+      if (existsSync(this.#filePath)) {
+        try {
+          const onDisk = JSON.parse(readFileSync(this.#filePath, 'utf8'));
+          const onDiskGen = Number.isSafeInteger(onDisk?.generation) ? onDisk.generation : 0;
+          if (onDiskGen !== this.#diskGeneration) {
+            throw new Error(`Routines file generation conflict (expected ${this.#diskGeneration}, on disk ${onDiskGen}); reload before writing`);
+          }
+        } catch (readErr) {
+          if (/generation conflict/.test(String(readErr?.message))) throw readErr;
+        }
+      }
+
+      const nextGen = this.#diskGeneration + 1;
+      const payload = JSON.stringify({
+        version: '1.3.0',
+        generation: nextGen,
+        updatedAt: new Date().toISOString(),
+        routines: [...this.#routines.values()],
+      }, null, 2);
+
+      // O_CREAT | O_EXCL with 0o600 ensures temp file cannot follow an attacker symlink or leak via 022 umask!
+      tmpFd = openSync(tmpPath, 'wx', 0o600);
+      writeFileSync(tmpFd, payload, 'utf8');
+      closeSync(tmpFd);
+      tmpFd = null;
+      if (process.platform !== 'win32') {
+        chmodSync(tmpPath, 0o600);
+      }
+      renameSync(tmpPath, this.#filePath);
+      this.#diskGeneration = nextGen;
+    } catch (err) {
+      if (tmpFd !== null) {
+        try { closeSync(tmpFd); } catch {}
+      }
+      try { rmSync(tmpPath, { force: true }); } catch {}
+      throw err;
+    } finally {
+      if (lockFd !== null) {
+        try { closeSync(lockFd); } catch {}
+      }
+      try { rmSync(lockPath, { force: true }); } catch {}
+    }
   }
 
   save(rawRoutine, options = {}) {
     if (!rawRoutine || typeof rawRoutine !== 'object' || Array.isArray(rawRoutine)) {
       throw new TypeError('Routine definition must be an object');
     }
-    const id = sanitizeId(rawRoutine.id);
+    const id = canonicalRoutineId(rawRoutine.id);
     const name = String(rawRoutine.name ?? id).trim().slice(0, 120);
     const rawSteps = Array.isArray(rawRoutine.steps) ? rawRoutine.steps : [];
     if (rawSteps.length === 0) {
@@ -192,8 +317,8 @@ export class BoundedRoutineStore {
     const steps = rawSteps.map((s, i) => sanitizeStep(s, i));
     const existing = this.#routines.get(id);
 
+    const snapshotBefore = this.#filePath && !options.skipPersist ? [...this.#routines.entries()] : null;
     if (!existing && this.#routines.size >= this.#maxRoutines) {
-      // Evict oldest routine by updatedAt to enforce strict memory bound
       const oldestKey = this.#routines.keys().next().value;
       if (oldestKey) this.#routines.delete(oldestKey);
     }
@@ -224,7 +349,7 @@ export class BoundedRoutineStore {
       updatedAt: now,
       steps,
       revisions,
-      stats: existing?.stats ?? {
+      stats: existing?.stats ? { ...existing.stats } : {
         runsTotal: 0,
         runsSucceeded: 0,
         healsTotal: 0,
@@ -234,15 +359,27 @@ export class BoundedRoutineStore {
       },
     };
 
-    // Refresh insertion order for bounded LRU eviction
     this.#routines.delete(id);
     this.#routines.set(id, record);
-    if (!options.skipPersist) this.#persistToDisk();
+    if (!options.skipPersist) {
+      try {
+        this.#persistToDisk();
+      } catch (err) {
+        if (snapshotBefore) this.#routines = new Map(snapshotBefore);
+        throw err;
+      }
+    }
     return structuredClone(record);
   }
 
   get(id) {
-    const rec = this.#routines.get(String(id ?? ''));
+    let canon;
+    try {
+      canon = canonicalRoutineId(id);
+    } catch {
+      return null;
+    }
+    const rec = this.#routines.get(canon);
     return rec ? structuredClone(rec) : null;
   }
 
@@ -262,36 +399,71 @@ export class BoundedRoutineStore {
   }
 
   delete(id) {
-    const deleted = this.#routines.delete(String(id ?? ''));
-    if (deleted) this.#persistToDisk();
-    return { id: String(id ?? ''), deleted };
+    let canon;
+    try {
+      canon = canonicalRoutineId(id);
+    } catch {
+      return { id: String(id ?? ''), deleted: false };
+    }
+    const snapshotBefore = this.#filePath ? [...this.#routines.entries()] : null;
+    const deleted = this.#routines.delete(canon);
+    if (deleted) {
+      try {
+        this.#persistToDisk();
+      } catch (err) {
+        if (snapshotBefore) this.#routines = new Map(snapshotBefore);
+        throw err;
+      }
+    }
+    return { id: canon, deleted };
   }
 
   /**
-   * Atomically patch a single step's semantic anchor after a verified self-heal,
-   * preserving the prior revision for one-command rollback.
+   * Optimistically commit verified self-heal patches as a single versioned revision.
+   * Requires exact `expectedVersion` and matching `step.id` for every patch so concurrent
+   * edits never silently corrupt the routine!
    */
-  patchStepAnchor(routineId, stepIndex, updatedAnchor, healReason) {
-    const rec = this.#routines.get(String(routineId ?? ''));
-    if (!rec || !rec.steps[stepIndex]) return null;
+  patchStepsBatch(routineId, expectedVersion, patches) {
+    if (!Array.isArray(patches) || patches.length === 0) return null;
+    const rec = this.#routines.get(canonicalRoutineId(routineId));
+    if (!rec) {
+      const err = new Error(`Routine "${routineId}" no longer exists`);
+      err.rpcCode = ERROR_CODES.ROUTINE_STEP_FAILED;
+      throw err;
+    }
+    if (rec.version !== expectedVersion) {
+      const err = new Error(`Routine "${routineId}" changed concurrently (expected v${expectedVersion}, current v${rec.version}); self-heal patch aborted`);
+      err.rpcCode = ERROR_CODES.ROUTINE_STEP_FAILED;
+      throw err;
+    }
     const nextSteps = structuredClone(rec.steps);
-    nextSteps[stepIndex] = {
-      ...nextSteps[stepIndex],
-      anchor: {
-        ...nextSteps[stepIndex].anchor,
-        ...updatedAnchor,
-        // Never clear destructive flag automatically on self-heal
-        destructive: Boolean(nextSteps[stepIndex].anchor?.destructive || updatedAnchor.destructive),
-      },
-    };
+    const summaryParts = [];
+    for (const p of patches) {
+      const targetStep = nextSteps[p.stepIndex];
+      if (!targetStep || targetStep.id !== p.stepId) {
+        const err = new Error(`Step identity mismatch at index ${p.stepIndex} (expected "${p.stepId}")`);
+        err.rpcCode = ERROR_CODES.ROUTINE_STEP_FAILED;
+        throw err;
+      }
+      nextSteps[p.stepIndex] = {
+        ...targetStep,
+        anchor: {
+          ...targetStep.anchor,
+          ...p.updatedAnchor,
+          destructive: Boolean(targetStep.anchor?.destructive || p.updatedAnchor.destructive),
+          isPassword: Boolean(targetStep.anchor?.isPassword),
+        },
+      };
+      summaryParts.push(`step ${p.stepIndex + 1}: ${String(p.healReason ?? '').slice(0, 60)}`);
+    }
     return this.save(
       { ...rec, steps: nextSteps },
-      { reason: `self-heal step ${stepIndex + 1}: ${String(healReason ?? '').slice(0, 120)}` },
+      { reason: `verified self-heal (${summaryParts.join('; ').slice(0, 150)})` },
     );
   }
 
   rollback(routineId, targetVersion = undefined) {
-    const rec = this.#routines.get(String(routineId ?? ''));
+    const rec = this.#routines.get(canonicalRoutineId(routineId));
     if (!rec) throw new Error(`Unknown routine: ${routineId}`);
     if (rec.revisions.length === 0) {
       throw new Error(`Routine "${routineId}" has no prior revisions to roll back to`);
@@ -309,15 +481,23 @@ export class BoundedRoutineStore {
   }
 
   recordRunTelemetry(routineId, { succeeded, heals, tokensSaved, llmTurnsAvoided }) {
-    const rec = this.#routines.get(String(routineId ?? ''));
+    let canon;
+    try { canon = canonicalRoutineId(routineId); } catch { return; }
+    const rec = this.#routines.get(canon);
     if (!rec) return;
+    const prevStats = { ...rec.stats };
     rec.stats.runsTotal++;
     if (succeeded) rec.stats.runsSucceeded++;
     rec.stats.healsTotal += heals;
     rec.stats.tokensSavedTotal += tokensSaved;
     rec.stats.llmTurnsAvoidedTotal += llmTurnsAvoided;
     rec.stats.lastRunAt = new Date().toISOString();
-    this.#persistToDisk();
+    try {
+      this.#persistToDisk();
+    } catch (err) {
+      rec.stats = prevStats;
+      throw err;
+    }
   }
 
   stats() {

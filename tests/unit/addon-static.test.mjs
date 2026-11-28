@@ -59,8 +59,13 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(childActor, /AbortController/, 'child actor must manage listener lifecycle via AbortController');
   assert.match(childActor, /shadowRoot/, 'child actor must support bounded open shadow DOM traversal');
   assert.match(childActor, /AgentNative:WaitFor/, 'child actor must support event-driven AgentNative:WaitFor');
+  assert.match(childActor, /resource:\/\/gre\/modules\/Timer\.sys\.mjs/, 'child actor waitFor must use privileged Timer.sys.mjs instead of content win.setTimeout');
+  assert.match(childActor, /Cu\.exportFunction/, 'child actor waitFor must export MutationObserver callback across Xray via Cu.exportFunction');
+  assert.match(childActor, /doc\.documentElement \?\? doc\.body/, 'child actor waitFor must observe doc.documentElement for early DOM readiness');
+  assert.match(childActor, /MAX_WAIT_OBSERVERS/, 'child actor waitFor must cap Shadow DOM MutationObservers');
   assert.match(childActor, /MutationObserver/, 'child actor waitFor must use MutationObserver with disconnect cleanup');
-  assert.match(childActor, /observer\.disconnect\(\)/, 'child actor waitFor must disconnect MutationObserver on finish/abort');
+  assert.match(childActor, /obs\.disconnect\(\)/, 'child actor waitFor must disconnect all MutationObservers on finish/abort');
+  assert.match(childActor, /catch \(obsErr\)/, 'child actor waitFor must catch observe() exceptions and clean up listeners');
 
   const bgSource = readFileSync(path.join(ROOT, 'addon', 'background.js'), 'utf8');
   assert.match(bgSource, /onHeadersReceived\.addListener/, 'background.js must attach StreamFilter in onHeadersReceived for non-3xx textual bodies');

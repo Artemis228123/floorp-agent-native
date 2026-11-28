@@ -3,17 +3,21 @@
  * Gecko JSWindowActorChild running directly inside each tab's content process.
  * Zero DevTools / Zero CDP. Hardened against real-Gecko Fission/Xray & memory pitfalls:
  *  - WeakRef-backed ref map cleared on `pagehide` and `didDestroy` (never pins detached nodes)
- *  - Cu.cloneInto() on all content-window event & scroll init dicts (Xray safe)
+ *  - Cu.cloneInto() on all content-window event & scroll init dicts and Cu.exportFunction() for MutationObserver
+ *  - Privileged Timer.sys.mjs setTimeout/clearTimeout (immune to content window clobbering)
  *  - TreeWalker with NodeFilter.FILTER_REJECT (2) to prune script/style/svg/nav/footer subtrees
  *  - Hard visited-node and output-char budgets (NO full-document outerHTML or querySelectorAll('*'))
- *  - Safe handling of null doc.body and SVGAnimatedString hrefs
+ *  - Safe handling of null doc.body, open Shadow DOM roots, and SVGAnimatedString hrefs
  *  - Redacts <input type="password"> values from snapshots and fill responses
  *  - Detects human verification gates and signals handoff (NEVER attempts bypass)
  */
 
+import { clearTimeout, setTimeout } from 'resource://gre/modules/Timer.sys.mjs';
+
 const MAX_NODES_CAP = 500;
 const MAX_VISITED_DOM_NODES = 6000;
 const MAX_SHADOW_DEPTH = 6;
+const MAX_WAIT_OBSERVERS = 16;
 const MAX_RAW_HTML_CHARS = 128 * 1024;
 const SKIP_READ_TAGS = new Set(['script', 'style', 'noscript', 'svg', 'nav', 'footer', 'template', 'iframe']);
 const INTERACTIVE_TAGS = new Set(['a', 'button', 'input', 'select', 'textarea', 'summary']);
@@ -561,14 +565,18 @@ export class AgentNativeChild extends JSWindowActorChild {
       const keyInit = Cu.cloneInto({ key: keyName, bubbles: true }, this.contentWindow);
       el.dispatchEvent(new this.contentWindow.KeyboardEvent('keydown', keyInit));
       el.dispatchEvent(new this.contentWindow.KeyboardEvent('keyup', keyInit));
-      return { ok: true, ref, action, key: keyName };
+      return isPassword
+        ? { ok: true, ref, action, redacted: true }
+        : { ok: true, ref, action, key: keyName };
     }
     return { ok: false, code: 'INVALID_ACTION', error: `Unsupported action: ${String(action)}` };
   }
 
   /**
-   * Event-driven bounded DOM condition wait (`MutationObserver` + `setTimeout`).
-   * Cleans up observer & timer unconditionally on match, timeout, `pagehide`, or `didDestroy`.
+   * Event-driven bounded DOM condition wait (`MutationObserver` + privileged `Timer.sys.mjs`).
+   * Traverses & observes `doc.documentElement` plus open Shadow DOM roots (capped at 16 observers),
+   * exports observer callbacks across Xray via `Cu.exportFunction`, and cleans up unconditionally
+   * on match, timeout, error, `pagehide`, or `didDestroy`.
    */
   #waitForCondition(options) {
     const doc = this.document;
@@ -580,63 +588,119 @@ export class AgentNativeChild extends JSWindowActorChild {
     const labelContains = options.labelContains ? String(options.labelContains).toLowerCase() : '';
     const startMs = Date.now();
 
-    const checkNow = () => {
+    const collectTextWithShadows = (container, maxChars, sharedBudget, foundShadows, depth = 0) => {
+      if (!container || maxChars <= 0 || sharedBudget.remaining <= 0 || depth > MAX_SHADOW_DEPTH) return '';
+      const parts = [];
+      let collected = 0;
+      const stack = [];
+      if (container.firstChild) stack.push(container.firstChild);
+
+      while (stack.length > 0 && collected < maxChars && sharedBudget.remaining > 0) {
+        const cur = stack.pop();
+        if (!cur) continue;
+        sharedBudget.remaining--;
+        if (cur.nextSibling) stack.push(cur.nextSibling);
+
+        if (cur.nodeType === 3) {
+          const piece = readBoundedTextSlice(cur, maxChars - collected);
+          if (piece) {
+            parts.push(piece);
+            collected += piece.length;
+          }
+        } else if (cur.nodeType === 1) {
+          const tag = cur.tagName?.toLowerCase() ?? '';
+          if (cur.shadowRoot && depth < MAX_SHADOW_DEPTH) {
+            if (foundShadows && foundShadows.size < MAX_WAIT_OBSERVERS) foundShadows.add(cur.shadowRoot);
+            const shadowTxt = collectTextWithShadows(cur.shadowRoot, maxChars - collected, sharedBudget, foundShadows, depth + 1);
+            if (shadowTxt) {
+              parts.push(' ', shadowTxt, ' ');
+              collected += shadowTxt.length + 2;
+            }
+          }
+          if (!SKIP_READ_TAGS.has(tag) && cur.firstChild) {
+            stack.push(cur.firstChild);
+          }
+        }
+      }
+      return parts.join('').replace(/\s+/g, ' ').trim();
+    };
+
+    const findElementWithShadows = (container, sharedBudget, foundShadows, depth = 0) => {
+      if (!container || sharedBudget.remaining <= 0 || depth > MAX_SHADOW_DEPTH) return false;
+      const walker = doc.createTreeWalker(container, 1 /* SHOW_ELEMENT */);
+      let el;
+      while (sharedBudget.remaining > 0 && (el = walker.nextNode())) {
+        sharedBudget.remaining--;
+        if (this.#isInteractiveElement(el)) {
+          const tag = el.tagName.toLowerCase();
+          const role = inferRole(el, tag);
+          const roleOk = !roleFilter || role === roleFilter;
+          let labelOk = !labelContains;
+          if (roleOk && labelContains) {
+            const label = (el.getAttribute?.('aria-label') || el.placeholder || el.name || collectBoundedText(el, 120, sharedBudget) || '').toLowerCase();
+            labelOk = label.includes(labelContains);
+          }
+          if (roleOk && labelOk && this.#checkActionability(el).actionable) {
+            return true;
+          }
+        }
+        if (el.shadowRoot && depth < MAX_SHADOW_DEPTH) {
+          if (foundShadows && foundShadows.size < MAX_WAIT_OBSERVERS) foundShadows.add(el.shadowRoot);
+          if (findElementWithShadows(el.shadowRoot, sharedBudget, foundShadows, depth + 1)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const checkNow = (foundShadows = null) => {
       const href = doc.location?.href ?? '';
       if (urlContains && !href.includes(urlContains)) return false;
-      const root = doc.body ?? doc.documentElement;
+      const root = doc.documentElement ?? doc.body;
       if (!root) return !textContains && !roleFilter && !labelContains;
 
       const sharedBudget = { remaining: MAX_VISITED_DOM_NODES };
       if (textContains) {
-        const txt = collectBoundedText(root, 32_000, sharedBudget).toLowerCase();
+        const txt = collectTextWithShadows(root, 32_000, sharedBudget, foundShadows, 0).toLowerCase();
         if (!txt.includes(textContains)) return false;
       }
       if (roleFilter || labelContains) {
-        const walker = doc.createTreeWalker(root, 1 /* SHOW_ELEMENT */);
-        let el;
-        let found = false;
-        while (sharedBudget.remaining > 0 && (el = walker.nextNode())) {
-          sharedBudget.remaining--;
-          if (!this.#isInteractiveElement(el)) continue;
-          const tag = el.tagName.toLowerCase();
-          const role = inferRole(el, tag);
-          if (roleFilter && role !== roleFilter) continue;
-          if (labelContains) {
-            const label = (el.getAttribute?.('aria-label') || el.placeholder || el.name || collectBoundedText(el, 120, sharedBudget) || '').toLowerCase();
-            if (!label.includes(labelContains)) continue;
-          }
-          const st = this.#checkActionability(el);
-          if (st.actionable) {
-            found = true;
-            break;
-          }
-        }
-        if (!found) return false;
+        if (!findElementWithShadows(root, sharedBudget, foundShadows, 0)) return false;
       }
       return true;
     };
 
-    if (checkNow()) {
+    const initialShadows = new Set();
+    if (checkNow(initialShadows)) {
       return Promise.resolve({ ok: true, matched: true, elapsedMs: 0, url: doc.location?.href ?? '' });
     }
 
     return new Promise((resolve) => {
       let settled = false;
-      let observer = null;
+      const observedTargets = new Set();
+      const observers = [];
       let timer = null;
       let coalesceTimer = null;
 
       const finish = (payload) => {
         if (settled) return;
         settled = true;
-        if (timer) win.clearTimeout(timer);
-        if (coalesceTimer) win.clearTimeout(coalesceTimer);
-        if (observer) {
-          try { observer.disconnect(); } catch {}
-          observer = null;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
         }
+        if (coalesceTimer !== null) {
+          clearTimeout(coalesceTimer);
+          coalesceTimer = null;
+        }
+        for (const obs of observers) {
+          try { obs.disconnect(); } catch {}
+        }
+        observers.length = 0;
+        observedTargets.clear();
         this.#abort.signal.removeEventListener('abort', onAbort);
-        win.removeEventListener('pagehide', onAbort);
+        try { win.removeEventListener('pagehide', onAbort); } catch {}
         resolve(payload);
       };
 
@@ -647,22 +711,56 @@ export class AgentNativeChild extends JSWindowActorChild {
       this.#abort.signal.addEventListener('abort', onAbort, { once: true });
       win.addEventListener('pagehide', onAbort, { once: true });
 
-      const target = doc.body ?? doc.documentElement;
-      if (target && typeof win.MutationObserver === 'function') {
-        observer = new win.MutationObserver(() => {
-          if (settled || coalesceTimer) return;
-          // Coalesce high-frequency DOM mutations so pathological pages never spin the content thread
-          coalesceTimer = win.setTimeout(() => {
-            coalesceTimer = null;
-            if (!settled && checkNow()) {
-              finish({ ok: true, matched: true, elapsedMs: Date.now() - startMs, url: doc.location?.href ?? '' });
-            }
-          }, 25);
-        });
-        observer.observe(target, Cu.cloneInto({ childList: true, subtree: true, attributes: true, characterData: true }, win));
+      const observeInit = typeof Cu?.cloneInto === 'function'
+        ? Cu.cloneInto({ childList: true, subtree: true, attributes: true, characterData: true }, win)
+        : { childList: true, subtree: true, attributes: true, characterData: true };
+
+      const onMutate = () => {
+        if (settled || coalesceTimer !== null) return;
+        // Coalesce high-frequency DOM mutations using privileged Timer.sys.mjs
+        coalesceTimer = setTimeout(() => {
+          coalesceTimer = null;
+          if (settled) return;
+          const nextShadows = new Set();
+          if (checkNow(nextShadows)) {
+            finish({ ok: true, matched: true, elapsedMs: Date.now() - startMs, url: doc.location?.href ?? '' });
+            return;
+          }
+          for (const sr of nextShadows) attachObserver(sr, false);
+        }, 25);
+      };
+
+      const exportedCallback = typeof Cu?.exportFunction === 'function'
+        ? Cu.exportFunction(onMutate, win)
+        : onMutate;
+
+      const attachObserver = (target, isPrimary) => {
+        if (!target || settled || observedTargets.has(target) || observers.length >= MAX_WAIT_OBSERVERS) return true;
+        if (typeof win.MutationObserver !== 'function') return true;
+        try {
+          const obs = new win.MutationObserver(exportedCallback);
+          obs.observe(target, observeInit);
+          observers.push(obs);
+          observedTargets.add(target);
+          return true;
+        } catch (obsErr) {
+          if (isPrimary) {
+            finish({ ok: false, code: 'WAIT_TIMEOUT', matched: false, elapsedMs: Date.now() - startMs, error: `Failed to observe DOM mutations: ${String(obsErr)}` });
+            return false;
+          }
+          return true;
+        }
+      };
+
+      const primaryTarget = doc.documentElement ?? doc.body;
+      if (primaryTarget && !attachObserver(primaryTarget, true)) {
+        return;
+      }
+      for (const sr of initialShadows) {
+        attachObserver(sr, false);
       }
 
-      timer = win.setTimeout(() => {
+      timer = setTimeout(() => {
         const matched = checkNow();
         finish(matched
           ? { ok: true, matched: true, elapsedMs: Date.now() - startMs, url: doc.location?.href ?? '' }

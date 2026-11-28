@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { startWorkbenchServer } from '../../bin/cli.mjs';
+import { resolveRoutinesFileFlag, startWorkbenchServer } from '../../bin/cli.mjs';
 import { FloorpNativeRuntime } from '../../host/browser-simulator.mjs';
 import { stageInstallFiles } from '../../host/installer.mjs';
 import { defaultIpcEndpoint, sendIpcRequest, startIpcDaemon } from '../../host/ipc-server.mjs';
 import { LiveNativeMessagingBridge } from '../../host/live-bridge.mjs';
+import { createMcpHandler } from '../../host/mcp-server.mjs';
 import { attachNativeMessagingStreams, encodeNativeMessage, NativeMessageDecoder } from '../../host/native-messaging.mjs';
 import { ALL_CAPABILITIES, createCapabilityPolicy } from '../../protocol/capabilities.mjs';
 import { createRequest, ERROR_CODES, METHODS } from '../../protocol/schema.mjs';
@@ -35,6 +36,10 @@ test('LiveNativeMessagingBridge enforces least-privilege defaults, container sco
   const addonSide = attachNativeMessagingStreams(hostToBrowser, browserToHost, async (msg) => {
     if (msg.method === METHODS.PREFS_GET && msg.params?.name === 'simulate.timeout') {
       return undefined;
+    }
+    if (msg.method === METHODS.PAGE_WAIT_FOR && msg.params?.labelContains === 'SlowAppear') {
+      await new Promise(r => setTimeout(r, 700));
+      return { jsonrpc: '2.0', id: msg.id, result: { ok: true, matched: true, elapsedMs: 700, url: 'https://ops.example.test/orders' } };
     }
     return simulatedAddon.handleJsonRpc(msg);
   });
@@ -80,10 +85,14 @@ test('LiveNativeMessagingBridge enforces least-privilege defaults, container sco
   assert.ok(r3.result.maxTotalBytes > 0);
   assert.equal(bridge.pendingCount, 0, 'no pending bridge entries may linger after replies');
 
-  // 3. Timeout cleanly rejects and releases pending map entry
+  // 3. Timeout cleanly rejects and releases pending map entry, while page.waitFor automatically extends bridge timeout!
   const timedOut = await sendIpcRequest(endpoint, createRequest(4, METHODS.PREFS_GET, { name: 'simulate.timeout' }));
   assert.equal(timedOut.error.code, ERROR_CODES.BRIDGE_TIMEOUT);
   assert.equal(bridge.pendingCount, 0, 'timed-out call must be evicted from pending map');
+
+  const slowWait = await sendIpcRequest(endpoint, createRequest(5, METHODS.PAGE_WAIT_FOR, { tabId: 1, labelContains: 'SlowAppear', timeoutMs: 1200 }));
+  assert.equal(slowWait.result.matched, true, 'LiveNativeMessagingBridge must extend timeout for valid page.waitFor calls');
+  assert.equal(bridge.pendingCount, 0);
 
   // 4. Browser-initiated agent.run from Floorp Sidebar invokes host planner -> calls back into live browser
   const sidebarReply = await new Promise((resolve) => {
@@ -261,6 +270,32 @@ test('Workbench HTTP server blocks DNS rebinding, cross-origin CSRF, and unauthe
   });
   assert.equal(okRpc.status, 200);
   assert.equal(JSON.parse(okRpc.body).result.ok, true);
+
+  // CLI flag validation & MCP prototype-op protection & /api/demo/self-heal simulator-only guard
+  assert.throws(() => resolveRoutinesFileFlag({ 'routines-file': true }), /requires a non-empty file path/i);
+  assert.equal(resolveRoutinesFileFlag({ 'routines-file': ' ./r.json ' }), './r.json');
+
+  const mcp = createMcpHandler(runtime);
+  const protoOp = await mcp({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'browser_routines', arguments: { op: 'toString' } } });
+  assert.equal(protoOp.error.code, ERROR_CODES.INVALID_PARAMS, 'MCP tool op map must reject prototype-inherited keys like toString');
+
+  // Remote/live proxy must refuse /api/demo/self-heal (never mutate a live connected browser)
+  const fakeRemote = {
+    handleJsonRpc: (m) => runtime.handleJsonRpc(m),
+    invoke: (m, p) => runtime.invoke(m, p),
+  };
+  const remoteWb = await startWorkbenchServer(fakeRemote, 0);
+  t.after(() => new Promise(r => remoteWb.server.close(r)));
+  const demoBlocked = await rawHttpRequest(remoteWb.port, {
+    method: 'POST',
+    reqPath: '/api/demo/self-heal',
+    headers: {
+      Host: `127.0.0.1:${remoteWb.port}`,
+      Origin: `http://127.0.0.1:${remoteWb.port}`,
+      'X-Agent-Token': remoteWb.sessionToken,
+    },
+  });
+  assert.equal(demoBlocked.status, 400, '/api/demo/self-heal must refuse non-simulator/remote live runtimes');
 });
 
 test('Extended primitives: minimized background windows, cookie jar import/export, password fill redaction, bounded rawHtml, extended actions, UNC/allowlist addon safety, and install staging', async (t) => {

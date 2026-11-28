@@ -129,11 +129,13 @@ export class FloorpNativeRuntime {
   #addons = new Map();
   #humanHandoffLog = [];
   #maxActiveTabs;
+  #routinesPersistent = false;
 
   constructor(options = {}) {
     this.#policy = options.policy ?? createCapabilityPolicy(ALL_CAPABILITIES);
     this.#har = new BoundedHarRingBuffer(options.harOptions);
     this.#maxActiveTabs = clampFiniteInt(options.maxActiveTabs, 16, 2, 256, 'maxActiveTabs');
+    this.#routinesPersistent = Boolean(typeof options.routinesFile === 'string' && options.routinesFile.trim());
     this.#agentRunner = new EmbeddedAgentRunner(
       (method, params) => this.#dispatchPolicyChecked(method, params),
       { maxHistory: options.maxAgentHistory ?? 100, planner: options.planner },
@@ -177,7 +179,13 @@ export class FloorpNativeRuntime {
       const initialSnap = buildAriaSnapshot(tab.html, { url: tab.url, snapshotVersion: tab.refs.reset() });
       for (const node of initialSnap.nodes) tab.refs.bind(node.ref, node);
       tab.lastSnapshot = initialSnap;
-      this.#routineEngine.observePage({ url: tab.url, viewMode: 'act', humanGate: initialSnap.humanGate, snapshot: initialSnap });
+      this.#routineEngine.observePage({
+        url: tab.url,
+        cookieStoreId: tab.cookieStoreId,
+        viewMode: 'act',
+        humanGate: initialSnap.humanGate,
+        snapshot: initialSnap,
+      });
 
       // Seed one compiled demo routine on the Ops Portal so users can immediately inspect & test self-healing
       const selectNode = initialSnap.nodes.find(n => n.name === 'status');
@@ -197,7 +205,6 @@ export class FloorpNativeRuntime {
             { id: 's4', kind: 'harExport', scrubSecrets: true, outputKey: 'har' },
           ],
         }, { skipPersist: true, reason: 'demo-seed' });
-        this.#routineEngine.siteMemory.linkRoutine('https://ops.example.test/orders', 'replay-failed-webhooks');
       }
       this.#cookies.set('firefox-container-1|ops.example.test|/|session_scope', {
         name: 'session_scope',
@@ -507,6 +514,18 @@ export class FloorpNativeRuntime {
           maxChars: params.maxChars,
           keepChrome: params.keepChrome,
         });
+        this.#routineEngine.observePage({
+          url: tab.url,
+          cookieStoreId: tab.cookieStoreId,
+          viewMode: 'read',
+          humanGate: ariaCheck.humanGate,
+        });
+        this.#routineEngine.observeAction({
+          kind: 'read',
+          tabId: tab.tabId,
+          cookieStoreId: tab.cookieStoreId,
+          url: tab.url,
+        });
         return { tabId: tab.tabId, humanGate: ariaCheck.humanGate, ...result };
       }
 
@@ -526,7 +545,13 @@ export class FloorpNativeRuntime {
           tab.refs.bind(node.ref, node);
         }
         tab.lastSnapshot = snap;
-        this.#routineEngine.observePage({ url: tab.url, viewMode: 'act', humanGate: snap.humanGate, snapshot: snap });
+        this.#routineEngine.observePage({
+          url: tab.url,
+          cookieStoreId: tab.cookieStoreId,
+          viewMode: 'act',
+          humanGate: snap.humanGate,
+          snapshot: snap,
+        });
         return { tabId: tab.tabId, ...snap };
       }
 
@@ -626,8 +651,9 @@ export class FloorpNativeRuntime {
           snapshot: tab.lastSnapshot,
           ...extra,
         });
+        const isSensitive = Boolean(params._sensitiveStep || node.redacted || node.inputType === 'password');
         if (action === 'fill') {
-          if (node.redacted || node.inputType === 'password') {
+          if (isSensitive) {
             observeAct({ redacted: true });
             return { ok: true, tabId: tab.tabId, ref: node.ref, action, redacted: true };
           }
@@ -636,7 +662,7 @@ export class FloorpNativeRuntime {
           return { ok: true, tabId: tab.tabId, ref: node.ref, action, value: node.value };
         }
         if (action === 'select') {
-          if (node.redacted || node.inputType === 'password' || (node.tag !== 'select' && node.role !== 'combobox' && node.role !== 'listbox')) {
+          if (isSensitive || (node.tag !== 'select' && node.role !== 'combobox' && node.role !== 'listbox')) {
             const err = new Error(`Action "select" requires a <select>/combobox control, not <${node.tag}>`);
             err.rpcCode = ERROR_CODES.INVALID_PARAMS;
             throw err;
@@ -652,8 +678,10 @@ export class FloorpNativeRuntime {
         }
         if (action === 'pressKey') {
           const key = String(params.key ?? 'Enter');
-          observeAct({ key });
-          return { ok: true, tabId: tab.tabId, ref: node.ref, action, key };
+          observeAct({ key, ...(isSensitive ? { redacted: true } : {}) });
+          return isSensitive
+            ? { ok: true, tabId: tab.tabId, ref: node.ref, action, redacted: true }
+            : { ok: true, tabId: tab.tabId, ref: node.ref, action, key };
         }
         if (action === 'click') {
           observeAct();
@@ -695,8 +723,8 @@ export class FloorpNativeRuntime {
         if (matchesNow()) {
           return { ok: true, matched: true, elapsedMs: 0, tabId: tab.tabId, url: tab.url };
         }
-        // Bounded poll for async simulator HTML updates
-        const deadline = start + Math.min(timeoutMs, 2000);
+        // Bounded poll for async simulator HTML updates honoring full timeoutMs (50..30_000)
+        const deadline = start + timeoutMs;
         while (Date.now() < deadline) {
           await new Promise(r => setTimeout(r, 25));
           if (matchesNow()) {
@@ -939,8 +967,20 @@ export class FloorpNativeRuntime {
       case METHODS.HAR_CONFIGURE:
         return this.#har.configure(params);
 
-      case METHODS.HAR_EXPORT:
-        return this.#har.exportHar({ ...params, allowedContainerIds: allowedContainers });
+      case METHODS.HAR_EXPORT: {
+        const res = this.#har.exportHar({ ...params, allowedContainerIds: allowedContainers });
+        if (!params.passive) {
+          const tid = params.tabId !== undefined ? Number(params.tabId) : null;
+          const tabObj = tid !== null && Number.isInteger(tid) ? this.#tabs.get(tid) : null;
+          this.#routineEngine.observeAction({
+            kind: 'harExport',
+            tabId: tabObj ? tabObj.tabId : null,
+            cookieStoreId: params.cookieStoreId ?? tabObj?.cookieStoreId ?? 'firefox-default',
+            url: tabObj?.url ?? '',
+          });
+        }
+        return res;
+      }
 
       case METHODS.HAR_CLEAR:
         return this.#har.clear({ ...params, allowedContainerIds: allowedContainers });
@@ -967,6 +1007,10 @@ export class FloorpNativeRuntime {
 
   recordExternalHarEntry(entry) {
     return this.#har.record(entry);
+  }
+
+  get isRoutinesPersistent() {
+    return this.#routinesPersistent;
   }
 
   getHumanHandoffs() {

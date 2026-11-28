@@ -140,7 +140,7 @@ export class LiveNativeMessagingBridge {
     return this.#closed;
   }
 
-  async #sendRawToBrowser(method, params) {
+  async #sendRawToBrowser(method, params, timeoutOverrideMs = null) {
     if (this.#closed) {
       const err = new Error('Native Messaging bridge to browser is disconnected');
       err.rpcCode = ERROR_CODES.BRIDGE_DISCONNECTED;
@@ -151,14 +151,17 @@ export class LiveNativeMessagingBridge {
       err.rpcCode = ERROR_CODES.MEMORY_LIMIT_EXCEEDED;
       throw err;
     }
+    const effectiveTimeoutMs = typeof timeoutOverrideMs === 'number' && Number.isFinite(timeoutOverrideMs)
+      ? Math.max(this.#timeoutMs, Math.trunc(timeoutOverrideMs))
+      : this.#timeoutMs;
     const bridgeId = `b-${randomUUID()}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(bridgeId);
-        const err = new Error(`Browser Native Messaging call "${method}" timed out after ${this.#timeoutMs}ms`);
+        const err = new Error(`Browser Native Messaging call "${method}" timed out after ${effectiveTimeoutMs}ms`);
         err.rpcCode = ERROR_CODES.BRIDGE_TIMEOUT;
         reject(err);
-      }, this.#timeoutMs);
+      }, effectiveTimeoutMs);
       this.#pending.set(bridgeId, { resolve, reject, timer });
       try {
         this.#output.write(encodeNativeMessage({
@@ -266,6 +269,9 @@ export class LiveNativeMessagingBridge {
         if (tabsReply?.error || !Array.isArray(tabsReply?.result)) {
           return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, 'Unable to verify tab container scope');
         }
+        for (const t of tabsReply.result.slice(0, 128)) {
+          this.#rememberTabContainer(Number(t.tabId), t.cookieStoreId);
+        }
         const targetTab = tabsReply.result.find(t => t.tabId === Number(normalizedParams.tabId));
         if (targetTab && !this.#policy.isContainerAllowed(targetTab.cookieStoreId)) {
           return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, `Tab ${targetTab.tabId} belongs to container "${targetTab.cookieStoreId}" outside session scope`);
@@ -276,7 +282,13 @@ export class LiveNativeMessagingBridge {
         ? { ...normalizedParams, allowedContainerIds: allowedContainers }
         : normalizedParams;
 
-      const browserReply = await this.#sendRawToBrowser(check.method, forwardParams);
+      let timeoutOverrideMs = null;
+      if (check.method === METHODS.PAGE_WAIT_FOR) {
+        const waitMs = clampFiniteInt(forwardParams.timeoutMs, 5000, 50, 30_000, 'timeoutMs');
+        timeoutOverrideMs = Math.max(this.#timeoutMs, waitMs + 5000);
+      }
+
+      const browserReply = await this.#sendRawToBrowser(check.method, forwardParams, timeoutOverrideMs);
       if (browserReply.error) {
         return createErrorResponse(check.id, browserReply.error.code ?? ERROR_CODES.INTERNAL_ERROR, browserReply.error.message, browserReply.error.data);
       }
@@ -348,18 +360,47 @@ export class LiveNativeMessagingBridge {
       });
     } else if (method === METHODS.PAGE_SNAPSHOT && Array.isArray(result.nodes)) {
       const tid = Number(params.tabId);
+      const storeId = this.#tabContainers.get(tid) ?? 'firefox-default';
       if (this.#tabSnapshots.size >= 64 && !this.#tabSnapshots.has(tid)) {
         const oldest = this.#tabSnapshots.keys().next().value;
         if (oldest !== undefined) this.#tabSnapshots.delete(oldest);
       }
       this.#tabSnapshots.set(tid, result);
-      this.#routineEngine.observePage({ url: result.url, viewMode: 'act', humanGate: result.humanGate, snapshot: result });
+      this.#routineEngine.observePage({ url: result.url, cookieStoreId: storeId, viewMode: 'act', humanGate: result.humanGate, snapshot: result });
+    } else if (method === METHODS.PAGE_DIFF) {
+      // page.diff re-snapshots & resets @eN refs on the tab; drop cached prior snapshot to prevent ref drift
+      this.#tabSnapshots.delete(Number(params.tabId));
+    } else if (method === METHODS.MEMORY_GC_TABS && Array.isArray(result.discarded)) {
+      for (const discardedTabId of result.discarded) {
+        this.#tabSnapshots.delete(Number(discardedTabId));
+      }
     } else if (method === METHODS.PAGE_READ && !params.passive) {
-      this.#routineEngine.observePage({ url: result.url, viewMode: 'read', humanGate: result.humanGate });
+      const tid = Number(params.tabId);
+      const storeId = this.#tabContainers.get(tid) ?? 'firefox-default';
+      this.#routineEngine.observePage({ url: result.url, cookieStoreId: storeId, viewMode: 'read', humanGate: result.humanGate });
+      // Metadata-only read trace event (zero response text/markdown)
+      this.#routineEngine.observeAction({
+        kind: 'read',
+        tabId: Number.isInteger(tid) ? tid : null,
+        cookieStoreId: storeId,
+        url: result.url ?? '',
+      });
+    } else if (method === METHODS.HAR_EXPORT && !params.passive) {
+      const tid = Number.isInteger(Number(params.tabId)) && params.tabId !== undefined ? Number(params.tabId) : null;
+      const storeId = params.cookieStoreId ?? (tid !== null ? this.#tabContainers.get(tid) : null) ?? 'firefox-default';
+      const snap = tid !== null ? this.#tabSnapshots.get(tid) : null;
+      // Metadata-only harExport trace event (zero bodies/headers)
+      this.#routineEngine.observeAction({
+        kind: 'harExport',
+        tabId: tid,
+        cookieStoreId: storeId,
+        url: snap?.url ?? '',
+      });
     } else if (method === METHODS.PAGE_ACT && result.ok) {
       const tid = Number(params.tabId);
       const snap = this.#tabSnapshots.get(tid) ?? null;
       const node = snap?.nodes?.find(n => n.ref === params.ref) ?? null;
+      const isSensitive = Boolean(params._sensitiveStep || result.redacted || node?.redacted || node?.inputType === 'password');
       this.#routineEngine.observeAction({
         kind: 'act',
         action: params.action,
@@ -370,8 +411,8 @@ export class LiveNativeMessagingBridge {
         snapshot: snap,
         deltaY: params.deltaY,
         key: params.key,
-        redacted: Boolean(result.redacted || node?.redacted || node?.inputType === 'password'),
-        ...(!result.redacted && params.value !== undefined ? { value: params.value } : {}),
+        redacted: isSensitive,
+        ...(!isSensitive && params.value !== undefined ? { value: params.value } : {}),
       });
     }
   }

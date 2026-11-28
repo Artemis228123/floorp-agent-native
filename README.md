@@ -56,8 +56,16 @@ node bin/cli.mjs daemon --session live --allow-privileged --token "$FLOORP_AGENT
 node bin/cli.mjs rpc tabs.open '{"url":"https://example.org","cookieStoreId":"firefox-container-1"}'
 node bin/cli.mjs rpc page.snapshot '{"tabId":1}'
 node bin/cli.mjs rpc page.act '{"tabId":1,"ref":"@e1","action":"click"}'
+node bin/cli.mjs rpc page.waitFor '{"tabId":1,"role":"button","labelContains":"Continue","timeoutMs":5000}'
 node bin/cli.mjs rpc har.export '{"tabId":1,"scrubSecrets":true,"maxBytes":524288}'
 node bin/cli.mjs rpc tabs.handoffHuman '{"tabId":1,"reason":"Complete login"}'
+
+# Record, auto-mine, run (zero-LLM + self-heal), and resume compiled routines:
+node bin/cli.mjs rpc routines.recordStart '{"id":"ops-check","name":"Ops Check","tabId":1,"cookieStoreId":"firefox-container-1"}'
+node bin/cli.mjs rpc routines.recordStop '{"autoSave":true}'
+node bin/cli.mjs rpc routines.suggest '{"minOccurrences":2}'
+node bin/cli.mjs rpc routines.run '{"routineId":"replay-failed-webhooks","tabId":1,"args":{"status":"failed"},"pauseForHeal":true}'
+node bin/cli.mjs rpc routines.resume '{"runId":"rrun-...","healRef":"@e4"}'
 ```
 
 ## Architecture
@@ -73,31 +81,31 @@ flowchart LR
     Native --> HAR["Bounded HAR 1.2 Ring Buffer (Paginated < 900 KiB)"]
 ```
 
-### Protocol Method Namespaces (39 Methods)
+### Protocol Method Namespaces (51 Methods)
 
 | Namespace | Methods | Default Policy |
 | --- | --- | --- |
 | `system.*` | `health`, `memoryStats`, `hibernateIdleTabs` | Enabled |
 | `tabs.*` | `list`, `open`, `openBackgroundWindow`, `close`, `navigate`, `handoffHuman` | Enabled |
-| `page.*` | `read`, `snapshot`, `peekSnapshot`, `diff`, `rawHtml`, `act` | Enabled (passwords redacted) |
+| `page.*` | `read`, `snapshot`, `peekSnapshot`, `diff`, `rawHtml`, `act`, `waitFor` | Enabled (passwords redacted) |
 | `containers.*` | `list`, `create`, `remove` | Enabled |
 | `har.*` | `configure`, `export` (paginated), `clear`, `stats` | Enabled |
 | `agent.*` | `run`, `status`, `cancel` | Enabled |
-| `routines.*` | `recordStart`, `recordStop`, `suggest` (auto pattern miner), `list`, `get`, `save`, `delete`, `run` (zero-LLM + 3-tier self-heal), `resume`, `rollback`, `siteMemory` | Enabled (inherits underlying container & action policy) |
-| `page.waitFor` | Event-driven bounded DOM/URL/element wait (`MutationObserver` + `AbortController`) | Enabled |
+| `routines.*` | `recordStart`, `recordStop`, `suggest` (auto pattern miner), `list`, `get`, `save`, `delete`, `run` (zero-LLM + 3-tier self-heal), `resume`, `rollback`, `siteMemory` | Enabled (inherits container & action policy) |
 | `prefs.*` / `addons.*` / `cookies.*` | `prefs.get`/`list`/`snapshot` & `addons.list` read-only by default; `prefs.set`/`restore`, `addons.install`/`setEnabled`/`uninstall`, and `cookies.*` require explicit `--allow-privileged` | Least-privilege opt-in |
 
-## Automation of Automations (Compiled Routines & Self-Healing)
+## Compiled Routines & Self-Healing
 
 Instead of burning 10–30 LLM turns re-discovering the same website layout on every recurring visit, Gecko Agent-Native records and distills repeated agent flows into **zero-LLM procedural routines** with **3-tier self-healing**:
 
-- **Passive Pattern Mining (`routines.suggest`):** Observes agent actions inside a bounded trace ring (automatically scrubbing password fields), spots workflows repeated across 2+ runs on the same generalized URL pattern (e.g. `/orders/*`), and auto-parameterizes varying inputs (`valueParam`).
+- **Passive Pattern Mining (`routines.suggest`):** Observes agent actions inside a bounded trace ring partitioned per `(cookieStoreId, tabId)` (scrubbing password values, printable keys on password inputs, and sensitive URL query params), spots workflows repeated across 2+ runs on the same generalized URL pattern (e.g. `/orders/*`), and auto-parameterizes varying inputs (`valueParam`).
 - **Explicit Recording (`routines.recordStart` / `recordStop`):** Turn any one-off browser run into a portable, parameterized routine backed by multi-signal semantic anchors (`role`, label tokens, `name`, `hrefPath`, heading context, and neighboring controls) rather than brittle CSS selectors or positional `@eN` indexes.
 - **3-Tier Self-Healing (`routines.run`):**
-  1. **Tier 0 (Exact Semantic Match — 0 LLM tokens):** Immediate replay when the semantic anchor matches unambiguously.
-  2. **Tier 1 (Deterministic Heuristic Self-Healing — 0 LLM tokens):** Scores actionable controls across role family, `name`, label token similarity, `hrefPath`, and neighborhood context—guarded by a minimum confidence threshold (`0.68`), an ambiguity margin (`>= 0.12` gap over runner-up), and a destructive-action guard (refuses silent healing onto delete/payment/transfer buttons unless `allowHealDestructive: true`).
-  3. **Tier 2 (Bounded Single-Step LLM Healer):** Optional pluggable callback invoked *only* for the broken step with a compact `@eN` snapshot. On verified success, the routine auto-patches to a new version (capped at 10 revisions) with one-call `routines.rollback`.
-- **Resumable Human Gates & Per-Origin Site Memory (`routines.resume`, `routines.siteMemory`):** If a routine hits a login or verification gate, it hands the tab to a visible window and checkpoints the exact step for `routines.resume`; a bounded 64-origin LRU cache remembers known gate paths, preferred views, and linked routines across visits. Pass `--routines-file ./routines.json` to persist routines explicitly to disk (zero implicit disk writes by default).
+  1. **Tier 0 (Exact Semantic Match — 0 LLM tokens):** Immediate replay when the semantic anchor has identifying evidence (label, `name`, or `hrefPath`) and matches a single actionable control on the bound origin/URL pattern.
+  2. **Tier 1 (Deterministic Heuristic Self-Healing — 0 LLM tokens):** Scores actionable controls across strict role family (never matching across password boundaries or mismatched input types), `name`, label token similarity, `hrefPath`, and neighborhood context—guarded by a minimum confidence threshold (`0.68`), an ambiguity margin (`>= 0.12` gap over runner-up), and a lexical destructive-action guard (refuses silent healing onto delete/payment/transfer buttons unless strict boolean `allowHealDestructive: true`; note that non-English or custom button labels should still be paired with `dryRunHeals: true` or explicit `postCondition` assertions).
+  3. **Tier 2 (Single-Step Agent Repair — In-Process JS or Interactive MCP/CLI):** Supports both an in-process pluggable `healer` callback (in `FloorpNativeRuntime` / `LiveNativeMessagingBridge`) **and** interactive MCP/CLI repair via `pauseForHeal: true`, which returns `status: "awaiting_heal"` with the compact `@eN` snapshot so an external agent can reply with `routines.resume({ runId, healRef })`. Tier-2 targets pass the exact same role-family, control-type, password-boundary, origin-binding, and destructive guards as Tier 1.
+- **Transactional Verified Auto-Patching & Rollback:** Self-heal anchor updates accumulate in memory during a run and commit atomically as a single versioned revision (checked against the run's starting version and step IDs; capped at 10 revisions/routine) **only after the entire routine succeeds** and passes all `assert`/`postCondition` steps. Pass `dryRunHeals: true` to test healing without modifying stored versions, or call `routines.rollback` anytime.
+- **Resumable Checkpoints, Site Memory & Explicit Persistence:** Paused human-gate and `awaiting_heal` checkpoints (capped at 32 active runs, 15-minute TTL) pin the exact routine version so mid-pause edits never execute stale steps. `BoundedSiteMemory` caches container-scoped per-origin preferred views, known gate paths, and live store-linked routines (64-origin LRU). Zero implicit disk writes occur by default; pass `--routines-file <path>` on `serve`, `daemon`, `native-host`, or `mcp` to persist routines explicitly using an exclusive lockfile, generation conflict checks, and `0o600` atomic temp-file writes.
 
 ## Browser Compatibility & Prior Art
 

@@ -294,8 +294,9 @@ document.getElementById('heal-demo-btn').addEventListener('click', async () => {
     return;
   }
   const heal = data.healsApplied?.[0];
+  const patchText = heal?.patchedToVersion ? `auto-patched to v${heal.patchedToVersion}` : 'dry-run (disk file untouched)';
   document.getElementById('agent-result').textContent = heal
-    ? `Self-healed "${heal.fromLabel}" -> "${heal.toLabel}" (Tier ${heal.tier}, confidence ${heal.confidence}, margin ${heal.margin}, auto-patched to v${heal.patchedToVersion}, saved ~${data.tokensSavedEstimate} tok with 0 LLM calls).`
+    ? `Self-healed "${heal.fromLabel}" -> "${heal.toLabel}" (Tier ${heal.tier}, confidence ${heal.confidence}, margin ${heal.margin}, ${patchText}, saved ~${data.tokensSavedEstimate} tok with 0 LLM calls).`
     : `Zero-LLM replay succeeded (${data.stepsExecuted} steps, saved ~${data.tokensSavedEstimate} tok, v${data.routineVersion}).`;
   document.getElementById('inspector-tab').value = 'routines';
   await loadState();

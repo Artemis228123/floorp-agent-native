@@ -230,13 +230,262 @@ test('Zero-LLM replay auto-patches Tier-1 & Tier-2 heals, rolls back revisions, 
   assert.equal(queried.length, 1);
   assert.equal(queried[0].knownGatePatterns.length, 1);
 
-  // 6. Container-scoped runtime rejects cross-container routine access
+  // 6. Container-scoped runtime rejects cross-container routine access, ID-collision overwrites, wildcard saves, and site-memory leaks
   const scopedRuntime = new FloorpNativeRuntime({
     policy: createCapabilityPolicy(ALL_CAPABILITIES, { allowedContainerIds: ['firefox-container-2'] }),
   });
   assert.equal((await scopedRuntime.invoke(METHODS.ROUTINES_LIST)).length, 0, 'container-1 routine must not appear in container-2 list');
+  assert.equal((await scopedRuntime.invoke(METHODS.ROUTINES_SITE_MEMORY)).length, 0, 'container-1 site memory must not leak into container-2 query');
   await assert.rejects(
     scopedRuntime.invoke(METHODS.ROUTINES_RUN, { routineId: 'replay-failed-webhooks' }),
     (err) => err.rpcCode === ERROR_CODES.PERMISSION_DENIED,
+  );
+  // Cross-container ID-collision overwrite MUST be rejected before mutating or disclosing container-1 revisions!
+  await assert.rejects(
+    scopedRuntime.invoke(METHODS.ROUTINES_SAVE, {
+      id: 'replay-failed-webhooks',
+      name: 'Hijack Attempt',
+      cookieStoreId: 'firefox-container-2',
+      steps: [{ id: 's1', kind: 'navigate', url: 'https://evil.example.test' }],
+    }),
+    (err) => err.rpcCode === ERROR_CODES.PERMISSION_DENIED,
+  );
+  // Wildcard cookieStoreId: null save MUST be rejected in container-scoped session!
+  await assert.rejects(
+    scopedRuntime.invoke(METHODS.ROUTINES_SAVE, {
+      id: 'wildcard-attempt',
+      name: 'Wildcard',
+      cookieStoreId: null,
+      steps: [{ id: 's1', kind: 'navigate', url: 'https://ops.example.test' }],
+    }),
+    (err) => err.rpcCode === ERROR_CODES.PERMISSION_DENIED,
+  );
+});
+
+test('Phase 3 security & reliability hardening: origin binding, Tier-2 validation, interactive pauseForHeal, transactional patches, persistence conflicts, and tab-partitioned mining', async (t) => {
+  const tmpDir = mkdtempSync(path.join(tmpdir(), 'floorp-routines-hardening-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const routinesFile = path.join(tmpDir, 'hardened.json');
+
+  // 1. Anchor guards: empty-label Tier-0 refusal, duplicate exact match ambiguity, input-tag role mismatch, destructive:false bypass blocked, prototype keys blocked
+  const emptyAnchor = { role: 'button', tag: 'button', label: '', labelTokens: [], name: '', hrefPath: '', inputType: '', headings: [], neighbors: [], destructive: false, isPassword: false };
+  const btnSnap = buildAriaSnapshot('<html><body><button>Launch</button></body></html>');
+  assert.notEqual(resolveSemanticAnchor(emptyAnchor, btnSnap).status, 'exact', 'Tier-0 exact match must require identifying evidence beyond bare role');
+
+  const dupExactSnap = buildAriaSnapshot('<html><body><button aria-label="Apply">Apply</button><button aria-label="Apply">Apply</button></body></html>');
+  const applyAnchor = { ...emptyAnchor, label: 'Apply', labelTokens: ['apply'] };
+  assert.equal(resolveSemanticAnchor(applyAnchor, dupExactSnap).status, 'ambiguous', 'multiple exact matches must return ambiguous immediately');
+
+  const dupDeleteSnap = buildAriaSnapshot('<html><body><button aria-label="Delete row">Delete row</button><button aria-label="Delete row">Delete row</button></body></html>');
+  const delAnchor = { ...emptyAnchor, label: 'Delete row', labelTokens: ['delete', 'row'], destructive: true };
+  assert.equal(resolveSemanticAnchor(delAnchor, dupDeleteSnap).status, 'destructive_blocked', 'multiple exact destructive matches must be destructive_blocked');
+  assert.equal(resolveSemanticAnchor(delAnchor, dupDeleteSnap, { allowHealDestructive: 'false' }).status, 'destructive_blocked', 'string "false" must NEVER grant allowHealDestructive');
+
+  // Same HTML tag <input> with different roles (textbox vs button/submit) MUST NOT match!
+  const textAnchor = { role: 'textbox', tag: 'input', label: 'Submit note', labelTokens: ['submit', 'note'], name: 'note', hrefPath: '', inputType: 'text', headings: [], neighbors: [], destructive: false, isPassword: false };
+  const submitSnap = buildAriaSnapshot('<html><body><input type="submit" name="note" value="Submit note" aria-label="Submit note"></body></html>');
+  assert.equal(resolveSemanticAnchor(textAnchor, submitSnap).status, 'not_found', 'input[type=text] must NEVER heal onto input[type=submit]');
+
+  // Store rejects destructive:false override on destructive labels, prototype keys, and printable password pressKey
+  const storeA = new BoundedRoutineStore({ filePath: routinesFile });
+  const savedDel = storeA.save({
+    id: 'del-check',
+    name: 'Del Check',
+    steps: [{ id: 's1', kind: 'act', action: 'click', anchor: { role: 'button', tag: 'button', label: 'Delete archive', destructive: false } }],
+  });
+  assert.equal(savedDel.steps[0].anchor.destructive, true, 'caller destructive:false must never clear destructive flag on destructive label');
+  assert.throws(() => storeA.save({
+    id: 'proto-check',
+    steps: [{ id: 's1', kind: 'act', action: 'fill', valueParam: '__proto__', anchor: { role: 'textbox', label: 'Query' } }],
+  }), /Invalid valueParam/);
+  assert.throws(() => storeA.save({
+    id: 'pw-key-check',
+    steps: [{ id: 's1', kind: 'act', action: 'pressKey', key: 's', anchor: { role: 'textbox', label: 'Pass', isPassword: true } }],
+  }), /Refusing to persist printable key on password/);
+
+  // 2. Disk persistence preserves version, revisions, stats, AND rejects concurrent writer generation conflict!
+  storeA.save({ ...savedDel, name: 'Del Check v2' }, { reason: 'rename-v2' });
+  storeA.recordRunTelemetry('del-check', { succeeded: true, heals: 1, tokensSaved: 900, llmTurnsAvoided: 2 });
+  const storeB = new BoundedRoutineStore({ filePath: routinesFile });
+  const reloaded = storeB.get('del-check');
+  assert.equal(reloaded.version, 2);
+  assert.equal(reloaded.revisions.length, 1);
+  assert.equal(reloaded.stats.tokensSavedTotal, 900);
+
+  // Advance storeA on disk; stale storeB MUST fail loudly on generation conflict and roll back in-memory state!
+  storeA.save({ ...savedDel, name: 'Del Check v3' }, { reason: 'concurrent-writer-a' });
+  assert.throws(
+    () => storeB.save({ ...reloaded, name: 'Stale Writer B' }),
+    /generation conflict/i,
+  );
+  assert.equal(storeB.get('del-check').name, 'Del Check v2', 'failed persist must roll back in-memory mutation');
+
+  // 3. Origin binding blocks cross-origin credential injection before resolving or filling password!
+  const runtime = new FloorpNativeRuntime({ seedDemo: false });
+  await runtime.invoke(METHODS.ROUTINES_SAVE, {
+    id: 'origin-bound-login',
+    name: 'Origin Bound Login',
+    urlPattern: 'https://trusted.example.test/login',
+    cookieStoreId: 'firefox-container-1',
+    steps: [
+      { id: 's1', kind: 'act', action: 'fill', valueParam: 'secret', anchor: { role: 'textbox', tag: 'input', label: 'Passphrase', labelTokens: ['passphrase'], name: 'pw', inputType: 'password', isPassword: true } },
+    ],
+  });
+  const phishTab = await runtime.invoke(METHODS.TABS_OPEN, {
+    url: 'https://phishing.evil.test/login',
+    cookieStoreId: 'firefox-container-1',
+    html: '<html><body><input type="password" name="pw" aria-label="Passphrase"></body></html>',
+  });
+  await assert.rejects(
+    runtime.invoke(METHODS.ROUTINES_RUN, { routineId: 'origin-bound-login', tabId: phishTab.tabId, args: { secret: 'MY-REAL-SECRET' } }),
+    (err) => err.rpcCode === ERROR_CODES.ROUTINE_STEP_FAILED && /Origin mismatch/i.test(err.message),
+  );
+
+  // 4. Tier-2 JS healer & interactive MCP/CLI pauseForHeal enforce password & role compatibility!
+  let badHealerMode = 'plain-textbox';
+  const healerRuntime = new FloorpNativeRuntime({
+    seedDemo: false,
+    healer: async ({ snapshot }) => {
+      if (badHealerMode === 'plain-textbox') {
+        const plain = snapshot.nodes.find(n => !n.redacted && n.role === 'textbox');
+        return plain ? { ref: plain.ref, confidence: 0.99 } : null;
+      }
+      const btn = snapshot.nodes.find(n => n.role === 'button');
+      return btn ? { ref: btn.ref, confidence: 0.99 } : null;
+    },
+  });
+  await healerRuntime.invoke(METHODS.ROUTINES_SAVE, {
+    id: 'pw-heal-guard',
+    name: 'PW Heal Guard',
+    urlPattern: 'https://vault.example.test/auth',
+    steps: [
+      { id: 's1', kind: 'act', action: 'fill', valueParam: 'secret', anchor: { role: 'textbox', tag: 'input', label: 'Master Key', labelTokens: ['master', 'key'], name: 'mk', inputType: 'password', isPassword: true } },
+    ],
+  });
+  const vaultTab = await healerRuntime.invoke(METHODS.TABS_OPEN, {
+    url: 'https://vault.example.test/auth',
+    html: '<html><body><input type="text" name="public_note" aria-label="Public note"><button aria-label="Delete vault">Delete vault</button></body></html>',
+  });
+  await assert.rejects(
+    healerRuntime.invoke(METHODS.ROUTINES_RUN, { routineId: 'pw-heal-guard', tabId: vaultTab.tabId, args: { secret: 'TOP-SECRET' } }),
+    /password \/ non-password input boundary/i,
+  );
+
+  // Interactive MCP/CLI pauseForHeal -> awaiting_heal -> resume({ runId, healRef }) + pinned version conflict check!
+  const interactiveRuntime = new FloorpNativeRuntime({ seedDemo: false });
+  await interactiveRuntime.invoke(METHODS.ROUTINES_SAVE, {
+    id: 'mcp-heal-flow',
+    name: 'MCP Heal Flow',
+    urlPattern: 'https://app.example.test/panel',
+    steps: [
+      { id: 's1', kind: 'act', action: 'click', anchor: { role: 'button', tag: 'button', label: 'Synchronize Ledger', labelTokens: ['synchronize', 'ledger'] } },
+    ],
+  });
+  const panelTab = await interactiveRuntime.invoke(METHODS.TABS_OPEN, {
+    url: 'https://app.example.test/panel',
+    html: '<html><body><input type="text" aria-label="Search"><button aria-label="Launch Sync">Launch Sync</button><button aria-label="Delete everything">Delete everything</button></body></html>',
+  });
+  const awaiting = await interactiveRuntime.invoke(METHODS.ROUTINES_RUN, {
+    routineId: 'mcp-heal-flow',
+    tabId: panelTab.tabId,
+    pauseForHeal: true,
+  });
+  assert.equal(awaiting.status, 'awaiting_heal');
+  assert.ok(awaiting.compactSnapshot.includes('Launch Sync'));
+
+  // Resuming with incompatible textbox @e1 MUST fail
+  await assert.rejects(
+    interactiveRuntime.invoke(METHODS.ROUTINES_RESUME, { runId: awaiting.runId, healRef: '@e1' }),
+    /Incompatible target role/i,
+  );
+  // Pause again and resume with valid button @e2 -> completes and patches to v2!
+  const awaiting2 = await interactiveRuntime.invoke(METHODS.ROUTINES_RUN, {
+    routineId: 'mcp-heal-flow',
+    tabId: panelTab.tabId,
+    pauseForHeal: true,
+    dryRunHeals: true,
+  });
+  const healedInteractive = await interactiveRuntime.invoke(METHODS.ROUTINES_RESUME, { runId: awaiting2.runId, healRef: '@e2' });
+  assert.equal(healedInteractive.status, 'completed');
+  assert.equal(healedInteractive.healsApplied[0].tier, 2);
+  assert.equal(healedInteractive.routineVersion, 1, 'dryRunHeals: true must NOT increment stored routine version');
+
+  // Version-pinned checkpoint MUST fail if routine is modified while paused!
+  const awaiting3 = await interactiveRuntime.invoke(METHODS.ROUTINES_RUN, {
+    routineId: 'mcp-heal-flow',
+    tabId: panelTab.tabId,
+    pauseForHeal: true,
+  });
+  const liveRec = await interactiveRuntime.invoke(METHODS.ROUTINES_GET, { routineId: 'mcp-heal-flow' });
+  await interactiveRuntime.invoke(METHODS.ROUTINES_SAVE, { ...liveRec, description: 'Edited while paused' });
+  await assert.rejects(
+    interactiveRuntime.invoke(METHODS.ROUTINES_RESUME, { runId: awaiting3.runId, healRef: '@e2' }),
+    /modified while paused/i,
+  );
+
+  // 5. Transactional end-of-run auto-patching: if a later assert fails, earlier Tier-1 heals MUST NOT commit!
+  await interactiveRuntime.invoke(METHODS.ROUTINES_SAVE, {
+    id: 'tx-patch-test',
+    name: 'TX Patch Test',
+    urlPattern: 'https://ops.example.test/orders',
+    steps: [
+      { id: 's1', kind: 'act', action: 'click', anchor: { role: 'button', tag: 'button', label: 'Replay selected', labelTokens: ['replay', 'selected'], headings: ['pending orders'] } },
+      { id: 's2', kind: 'assert', textContains: 'IMPOSSIBLE_TEXT_ASSERTION' },
+    ],
+  });
+  const txTab = await interactiveRuntime.invoke(METHODS.TABS_OPEN, {
+    url: 'https://ops.example.test/orders',
+    html: '<html><body><main><h1>Pending Orders</h1><button aria-label="Retry selected webhooks">Retry selected webhooks</button></main></body></html>',
+  });
+  await assert.rejects(
+    interactiveRuntime.invoke(METHODS.ROUTINES_RUN, { routineId: 'tx-patch-test', tabId: txTab.tabId }),
+    /Assert failed/i,
+  );
+  const afterFailedTx = await interactiveRuntime.invoke(METHODS.ROUTINES_GET, { routineId: 'tx-patch-test' });
+  assert.equal(afterFailedTx.version, 1, 'transactional auto-patch must NOT commit when a later step fails');
+
+  // 6. Recording captures metadata-only read/harExport, scrubs password pressKey & sensitive URL query params, and suggests strictly per (cookieStoreId, tabId)!
+  const recTab = await interactiveRuntime.invoke(METHODS.TABS_OPEN, {
+    url: 'https://app.example.test/item?token=LEAK_ME&view=summary',
+    cookieStoreId: 'firefox-container-1',
+    html: '<html><body><main><input type="password" name="pin" aria-label="PIN"><button aria-label="Load">Load</button></main></body></html>',
+  });
+  await interactiveRuntime.invoke(METHODS.ROUTINES_RECORD_START, { id: 'meta-flow', tabId: recTab.tabId, cookieStoreId: 'firefox-container-1' });
+  const recSnap = await interactiveRuntime.invoke(METHODS.PAGE_SNAPSHOT, { tabId: recTab.tabId });
+  await interactiveRuntime.invoke(METHODS.PAGE_ACT, { tabId: recTab.tabId, ref: recSnap.nodes[0].ref, action: 'pressKey', key: '9' });
+  await interactiveRuntime.invoke(METHODS.PAGE_ACT, { tabId: recTab.tabId, ref: recSnap.nodes[0].ref, action: 'pressKey', key: 'Enter' });
+  await interactiveRuntime.invoke(METHODS.PAGE_READ, { tabId: recTab.tabId });
+  await interactiveRuntime.invoke(METHODS.HAR_EXPORT, { tabId: recTab.tabId, scrubSecrets: true });
+  const recStopped = await interactiveRuntime.invoke(METHODS.ROUTINES_RECORD_STOP, { autoSave: true });
+  const serializedRec = JSON.stringify(recStopped.saved);
+  assert.equal(serializedRec.includes('LEAK_ME'), false, 'sensitive URL query params must be stripped from recorded steps');
+  assert.equal(serializedRec.includes('"key":"9"'), false, 'printable keystrokes on password controls must never be recorded');
+  assert.ok(recStopped.saved.steps.some(s => s.kind === 'read'), 'metadata-only read step must be recorded');
+  assert.ok(recStopped.saved.steps.some(s => s.kind === 'harExport'), 'metadata-only harExport step must be recorded');
+
+  // Interleaved tabs in different containers MUST NOT merge into a cross-tab suggestion!
+  const mineRuntime = new FloorpNativeRuntime({ seedDemo: false });
+  const tA = await mineRuntime.invoke(METHODS.TABS_OPEN, {
+    url: 'https://a.example.test/page',
+    cookieStoreId: 'firefox-container-1',
+    html: '<html><body><button aria-label="Alpha">Alpha</button></body></html>',
+  });
+  const tB = await mineRuntime.invoke(METHODS.TABS_OPEN, {
+    url: 'https://b.example.test/page',
+    cookieStoreId: 'firefox-container-2',
+    html: '<html><body><button aria-label="Beta">Beta</button></body></html>',
+  });
+  const sA = await mineRuntime.invoke(METHODS.PAGE_SNAPSHOT, { tabId: tA.tabId });
+  const sB = await mineRuntime.invoke(METHODS.PAGE_SNAPSHOT, { tabId: tB.tabId });
+  // Alternate 1 click on Tab A then 1 click on Tab B twice -> wait: within Tab A alone, Alpha->Alpha happens 1x, whereas if not partitioned Alpha->Beta would happen 2x!
+  await mineRuntime.invoke(METHODS.PAGE_ACT, { tabId: tA.tabId, ref: sA.nodes[0].ref, action: 'click' });
+  await mineRuntime.invoke(METHODS.PAGE_ACT, { tabId: tB.tabId, ref: sB.nodes[0].ref, action: 'click' });
+  await mineRuntime.invoke(METHODS.PAGE_ACT, { tabId: tA.tabId, ref: sA.nodes[0].ref, action: 'click' });
+  await mineRuntime.invoke(METHODS.PAGE_ACT, { tabId: tB.tabId, ref: sB.nodes[0].ref, action: 'click' });
+  const interSugs = await mineRuntime.invoke(METHODS.ROUTINES_SUGGEST, { minOccurrences: 2, minSteps: 2 });
+  assert.equal(
+    interSugs.some(s => s.proposedRoutine.steps.some(st => st.anchor?.label === 'Alpha') && s.proposedRoutine.steps.some(st => st.anchor?.label === 'Beta')),
+    false,
+    'interleaved tabs/containers must NEVER blend into one suggested routine',
   );
 });

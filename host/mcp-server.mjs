@@ -80,7 +80,7 @@ export const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'browser_routines',
-    description: 'Record, auto-suggest, compile, run (zero-LLM fast path with 3-tier self-healing & auto-patching), resume after human gate, rollback revisions, or inspect per-origin site memory.',
+    description: 'Record, auto-suggest, compile, run (zero-LLM fast path with 3-tier self-healing, interactive pauseForHeal, dryRunHeals, & transactional auto-patching), resume after human gate or heal pause, rollback revisions, or inspect container-scoped per-origin site memory.',
     inputSchema: {
       type: 'object',
       required: ['op'],
@@ -89,18 +89,27 @@ export const MCP_TOOLS = Object.freeze([
         routineId: { type: 'string' },
         id: { type: 'string' },
         name: { type: 'string' },
+        description: { type: 'string' },
+        reason: { type: 'string' },
         tabId: { type: 'integer' },
         cookieStoreId: { type: 'string' },
         runId: { type: 'string' },
+        healRef: { type: 'string' },
         routine: { type: 'object' },
         args: { type: 'object' },
         autoHeal: { type: 'boolean' },
         autoPatch: { type: 'boolean' },
+        dryRunHeals: { type: 'boolean' },
+        pauseForHeal: { type: 'boolean' },
         allowHealDestructive: { type: 'boolean' },
         autoSave: { type: 'boolean' },
         version: { type: 'integer' },
         origin: { type: 'string' },
         minOccurrences: { type: 'integer' },
+        minSteps: { type: 'integer' },
+        maxSuggestions: { type: 'integer' },
+        minConfidence: { type: 'number' },
+        ambiguityMargin: { type: 'number' },
       },
     },
   },
@@ -176,9 +185,9 @@ function mapToolToRpc(toolName, args = {}) {
     case 'browser_wait': return [METHODS.PAGE_WAIT_FOR, cleanParams];
     case 'browser_run_agent': return [METHODS.AGENT_RUN, cleanParams];
     default: {
+      if (!Object.hasOwn(TOOL_OP_MAP, toolName)) return [null, cleanParams];
       const table = TOOL_OP_MAP[toolName];
-      if (!table) return [null, cleanParams];
-      const rpcMethod = typeof op === 'string' ? table[op] ?? null : null;
+      const rpcMethod = typeof op === 'string' && Object.hasOwn(table, op) ? table[op] : null;
       return [rpcMethod, cleanParams];
     }
   }

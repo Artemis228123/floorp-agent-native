@@ -110,6 +110,14 @@ function readBody(req, maxBytes = 1024 * 1024) {
   });
 }
 
+export function resolveRoutinesFileFlag(flags) {
+  if (flags['routines-file'] === undefined) return undefined;
+  if (typeof flags['routines-file'] !== 'string' || !flags['routines-file'].trim()) {
+    throw new Error('--routines-file requires a non-empty file path argument');
+  }
+  return flags['routines-file'].trim();
+}
+
 function createRemoteRuntimeProxy(endpoint, authToken = undefined) {
   return {
     handleJsonRpc(msg) {
@@ -217,7 +225,7 @@ export async function startWorkbenchServer(runtime, port = 0) {
           runtime.invoke(METHODS.PREFS_LIST),
           runtime.invoke(METHODS.ADDONS_LIST),
           runtime.invoke(METHODS.HAR_STATS),
-          runtime.invoke(METHODS.HAR_EXPORT, { scrubSecrets: true }),
+          runtime.invoke(METHODS.HAR_EXPORT, { scrubSecrets: true, passive: true }),
           runtime.invoke(METHODS.ROUTINES_LIST).catch(() => []),
           runtime.invoke(METHODS.ROUTINES_SUGGEST).catch(() => []),
           runtime.invoke(METHODS.ROUTINES_SITE_MEMORY).catch(() => []),
@@ -309,8 +317,13 @@ export async function startWorkbenchServer(runtime, port = 0) {
       }
 
       if (req.method === 'POST' && url.pathname === '/api/demo/self-heal') {
-        // Mutate a temporary isolated tab (inject top banner shifting every @eN ref + rename button)
-        // and execute the compiled zero-LLM routine so operators can inspect Tier-1 self-healing live!
+        // Strictly restrict synthetic HTML demo to local offline simulator so it NEVER navigates
+        // a live connected Floorp/Firefox browser or pollutes an explicit --routines-file!
+        if (!(runtime instanceof FloorpNativeRuntime)) {
+          res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Self-heal demo is only available in local offline simulator mode (refusing to mutate a connected live browser)' }));
+          return;
+        }
         let tempTabId = null;
         try {
           const mutatedHtml = `<!doctype html><html><head><title>Checkout Orders — Ops Portal (v2 UI)</title></head><body>
@@ -337,7 +350,8 @@ export async function startWorkbenchServer(runtime, port = 0) {
             tabId: tempTabId,
             args: { status: 'failed' },
             autoHeal: true,
-            autoPatch: true,
+            autoPatch: !runtime.isRoutinesPersistent,
+            dryRunHeals: runtime.isRoutinesPersistent,
           });
           res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(runRes));
@@ -473,7 +487,7 @@ async function runSoak(cycles = 500) {
 async function main() {
   const { cmd, positionals, flags } = parseArgs(process.argv);
   const authToken = flags.token ? String(flags.token) : (process.env.FLOORP_AGENT_TOKEN || undefined);
-  const routinesFile = flags['routines-file'] ? String(flags['routines-file']) : undefined;
+  const routinesFile = resolveRoutinesFileFlag(flags);
   const policy = createCapabilityPolicy(flags['allow-privileged'] ? ALL_CAPABILITIES : SAFE_DEFAULT_CAPABILITIES);
 
   if (cmd === 'serve') {
@@ -588,14 +602,14 @@ async function main() {
 
   console.log([
     'Gecko Agent-Native CLI (Floorp & Firefox ESR)',
-    '  node bin/cli.mjs serve [--port 0] [--connect <pipe>]            Control & Token-Savings Workbench',
-    '  node bin/cli.mjs native-host [--session live] [--allow-privileged] Live Native Messaging <-> IPC broker',
-    '  node bin/cli.mjs daemon [--session default] [--allow-privileged] Warm local IPC daemon (offline simulator)',
-    '  node bin/cli.mjs mcp [--connect <pipe>] [--token <t>]           MCP JSON-RPC 2.0 stdio server',
-    '  node bin/cli.mjs rpc <method> [json] [--connect <pipe>]         Invoke a single RPC on a live IPC daemon',
-    '  node bin/cli.mjs doctor [--connect <pipe>] [--json]             Check files, launchers, and live IPC health',
-    '  node bin/cli.mjs install-plan [--write-dir <dir>]               Preview or stage Floorp/ESR attachment files',
-    '  node bin/cli.mjs soak [--cycles 500]                            Run offline simulator bounded-memory soak',
+    '  node bin/cli.mjs serve [--port 0] [--connect <pipe>] [--routines-file <p>]    Control & Token-Savings Workbench',
+    '  node bin/cli.mjs native-host [--session live] [--allow-privileged] [--routines-file <p>] Live Native Messaging <-> IPC broker',
+    '  node bin/cli.mjs daemon [--session default] [--allow-privileged] [--routines-file <p>]   Warm local IPC daemon (offline simulator)',
+    '  node bin/cli.mjs mcp [--connect <pipe>] [--token <t>] [--routines-file <p>]   MCP JSON-RPC 2.0 stdio server',
+    '  node bin/cli.mjs rpc <method> [json] [--connect <pipe>]                       Invoke a single RPC on a live IPC daemon',
+    '  node bin/cli.mjs doctor [--connect <pipe>] [--json]                           Check files, launchers, and live IPC health',
+    '  node bin/cli.mjs install-plan [--write-dir <dir>]                             Preview or stage Floorp/ESR attachment files',
+    '  node bin/cli.mjs soak [--cycles 500]                                          Run offline simulator bounded-memory soak',
   ].join('\n'));
 }
 
