@@ -1,0 +1,30 @@
+{
+  "name": "floorp-agent-native",
+  "version": "0.1.0",
+  "description": "Zero-DevTools, token-compact, leak-bounded agent-native control layer and embedded runtime for Floorp/Firefox.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "floorp-agent": "./bin/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/unit/*.test.mjs tests/integration/*.test.mjs",
+    "test:unit": "node --test tests/unit/*.test.mjs",
+    "test:integration": "node --test tests/integration/*.test.mjs",
+    "benchmark": "node --permission --allow-fs-read=. benchmark.mjs",
+    "serve": "node bin/cli.mjs serve"
+  },
+  "keywords": [
+    "floorp",
+    "firefox",
+    "gecko",
+    "agent-native",
+    "mcp",
+    "har",
+    "accessibility-tree",
+    "containers"
+  ],
+  "license": "MIT"
+}

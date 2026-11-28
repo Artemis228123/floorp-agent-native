@@ -1,0 +1,111 @@
+[
+  {
+    "namespace": "agentNative",
+    "description": "Privileged Gecko ExtensionAPI exposing native Floorp/Firefox control without DevTools or CDP.",
+    "functions": [
+      {
+        "name": "registerActors",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "unregisterActors",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "queryTabActor",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "tabId", "type": "integer" },
+          { "name": "messageName", "type": "string" },
+          { "name": "payload", "type": "object", "additionalProperties": true, "optional": true }
+        ]
+      },
+      {
+        "name": "getPref",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "name", "type": "string" }
+        ]
+      },
+      {
+        "name": "setPref",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "name", "type": "string" },
+          { "name": "value", "type": "any" }
+        ]
+      },
+      {
+        "name": "listPrefs",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "prefix", "type": "string", "optional": true },
+          { "name": "limit", "type": "integer", "optional": true }
+        ]
+      },
+      {
+        "name": "installAddonFromPath",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "filePath", "type": "string" },
+          { "name": "temporary", "type": "boolean", "optional": true }
+        ]
+      },
+      {
+        "name": "setAddonEnabled",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "addonId", "type": "string" },
+          { "name": "enabled", "type": "boolean" }
+        ]
+      },
+      {
+        "name": "uninstallAddon",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "addonId", "type": "string" }
+        ]
+      },
+      {
+        "name": "listAddons",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "surfaceTabForHuman",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "tabId", "type": "integer" },
+          { "name": "reason", "type": "string", "optional": true }
+        ]
+      },
+      {
+        "name": "discardTab",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "tabId", "type": "integer" }
+        ]
+      },
+      {
+        "name": "getMemorySummary",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      }
+    ]
+  }
+]

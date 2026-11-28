@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Floorp / Gecko Agent-Native Control Workbench</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="logo" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="2" y="2" width="20" height="20" rx="5" fill="none" stroke="currentColor" stroke-width="2"></rect>
+        <path d="M7 9h10M7 13h6M16 13l2 2-2 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+      </svg>
+      <div>
+        <span class="brand-name">Gecko Agent-Native</span>
+        <span class="brand-sub">Floorp &amp; Firefox ESR · Zero DevTools · Zero CDP</span>
+      </div>
+    </div>
+    <nav class="topbar-actions" aria-label="Primary actions">
+      <span class="pill pill-ok" id="protocol-pill">Native IPC Ready</span>
+      <button id="hibernate-btn" type="button" class="btn btn-secondary">Hibernate Idle Tabs</button>
+      <button id="theme-btn" type="button" class="btn btn-secondary" aria-pressed="false">Light theme</button>
+    </nav>
+  </header>
+
+  <main class="shell">
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow">GECKO-NATIVE CONTROL PLANE</p>
+        <h1>Control Floorp &amp; Firefox ESR directly — without DevTools or memory drift.</h1>
+        <p class="lead">Inspect containers, cookies, preferences, extensions, bounded HAR 1.2 captures, and token-compact page views from one local control layer.</p>
+      </div>
+      <div class="kpi-strip" aria-label="Runtime metrics">
+        <article class="kpi">
+          <span class="kpi-label">Token Reduction (Read)</span>
+          <strong class="kpi-value" id="kpi-read-save">—</strong>
+          <span class="kpi-sub" id="kpi-read-sub">vs raw HTML</span>
+        </article>
+        <article class="kpi">
+          <span class="kpi-label">Token Reduction (@eN Act)</span>
+          <strong class="kpi-value" id="kpi-act-save">—</strong>
+          <span class="kpi-sub" id="kpi-act-sub">compact ARIA refs</span>
+        </article>
+        <article class="kpi">
+          <span class="kpi-label">Bounded HAR Ring</span>
+          <strong class="kpi-value" id="kpi-har-mem">—</strong>
+          <span class="kpi-sub" id="kpi-har-sub">evicted: 0</span>
+        </article>
+        <article class="kpi">
+          <span class="kpi-label">Live WeakMap Refs</span>
+          <strong class="kpi-value" id="kpi-refs">—</strong>
+          <span class="kpi-sub" id="kpi-tabs-sub">tabs loaded</span>
+        </article>
+      </div>
+    </section>
+
+    <section class="workbench-grid">
+      <!-- Left Main Stage: Token Compression & Interactive Snapshot Explorer -->
+      <article class="panel stage">
+        <div class="panel-head">
+          <div>
+            <h2>Token-Compact Page Views</h2>
+            <p class="muted">Compare raw HTML cost against Readability Markdown, @eN ARIA tree, and incremental diffs.</p>
+          </div>
+          <div class="seg-control" role="tablist" aria-label="Page representation mode">
+            <button type="button" role="tab" class="seg-btn is-active" data-view="act" aria-selected="true">@eN ARIA Tree</button>
+            <button type="button" role="tab" class="seg-btn" data-view="read" aria-selected="false">Readability MD</button>
+            <button type="button" role="tab" class="seg-btn" data-view="diff" aria-selected="false">Turn Diff</button>
+          </div>
+        </div>
+
+        <div class="bar-chart" id="token-bars" aria-label="Token budget comparison chart"></div>
+
+        <div class="filter-row">
+          <input id="node-search" type="search" placeholder="Filter @eN refs, labels, or roles..." aria-label="Filter snapshot lines">
+          <button id="run-agent-btn" type="button" class="btn btn-primary">Run Embedded Agent on Tab</button>
+          <button id="handoff-btn" type="button" class="btn btn-secondary">Test Human Handoff</button>
+        </div>
+
+        <pre class="code-stage" id="snapshot-output" tabindex="0">Loading live snapshot...</pre>
+        <p class="status-line" id="agent-result" aria-live="polite">Zero DevTools/CDP ports open. Ready.</p>
+      </article>
+
+      <!-- Right Inspector Drawer: Containers, Cookies, Prefs, Add-ons, HAR -->
+      <aside class="panel inspector">
+        <div class="panel-head">
+          <h2>Native Gecko Inspector</h2>
+          <select id="inspector-tab" aria-label="Inspector domain">
+            <option value="containers">Containers &amp; Cookies</option>
+            <option value="har">Bounded HAR 1.2</option>
+            <option value="prefs">about:config Prefs</option>
+            <option value="addons">Extensions (AddonManager)</option>
+            <option value="install">Floorp / ESR Attach Plan</option>
+          </select>
+        </div>
+        <div id="inspector-body" class="inspector-body"></div>
+      </aside>
+    </section>
+
+    <!-- Live Try Your Own Input Sandbox -->
+    <section class="panel sandbox">
+      <div class="panel-head">
+        <div>
+          <h2>Try Your Own HTML</h2>
+          <p class="muted">Paste any real web page HTML below to measure live token compression, @eN actionability diagnostics, and turn-to-turn diff cost.</p>
+        </div>
+        <div class="sandbox-actions">
+          <button id="load-gate-sample" type="button" class="btn btn-secondary">Load Human-Gate Sample</button>
+          <button id="load-modal-sample" type="button" class="btn btn-secondary">Load Obscured-Modal Sample</button>
+          <button id="analyze-html-btn" type="button" class="btn btn-primary">Analyze HTML</button>
+        </div>
+      </div>
+      <div class="sandbox-grid">
+        <textarea id="sandbox-html" rows="7" aria-label="Custom HTML input" placeholder="Paste raw HTML here..."></textarea>
+        <div class="sandbox-metrics" id="sandbox-summary">
+          <p class="muted">Click <strong>Analyze HTML</strong> to inspect Readability Markdown, @eN interactive refs, occlusion warnings, and exact token savings.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

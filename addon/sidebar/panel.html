@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Floorp Agent-Native Sidebar</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <header class="sidebar-header">
+    <div class="brand">
+      <span class="dot" id="conn-dot"></span>
+      <h1>Agent Native</h1>
+    </div>
+    <button id="refresh-btn" type="button" class="btn-ghost">Refresh</button>
+  </header>
+
+  <main class="sidebar-body">
+    <section class="card">
+      <h2>Active Tab Agent</h2>
+      <label class="field">
+        <span>Task prompt</span>
+        <textarea id="agent-prompt" rows="3" placeholder="Summarize active tab, inspect HAR failures, or audit cookies in this container..."></textarea>
+      </label>
+      <div class="row">
+        <select id="view-mode" aria-label="Token view mode">
+          <option value="read">Readability Markdown (~90% fewer tokens)</option>
+          <option value="act">Compact @eN ARIA tree</option>
+          <option value="diff">Incremental turn diff</option>
+        </select>
+        <button id="run-btn" type="button" class="btn-primary">Run Agent</button>
+      </div>
+      <p id="run-status" class="muted" aria-live="polite">Idle — zero DevTools attached.</p>
+    </section>
+
+    <section class="card">
+      <h2>Memory &amp; HAR Guard</h2>
+      <dl class="metrics" id="metrics-grid">
+        <div><dt>HAR Buffer</dt><dd id="m-har">—</dd></div>
+        <div><dt>Evicted</dt><dd id="m-evicted">—</dd></div>
+        <div><dt>Cached Tabs</dt><dd id="m-tabs">—</dd></div>
+        <div><dt>Inflight</dt><dd id="m-inflight">—</dd></div>
+      </dl>
+    </section>
+  </main>
+  <script src="panel.js"></script>
+</body>
+</html>
