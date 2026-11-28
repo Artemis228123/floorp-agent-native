@@ -842,8 +842,10 @@ test('Round 2 hardening: root-page matching, per-container recording & eviction 
   writeFileSync(badRecFile, JSON.stringify({ version: '1.3.0', generation: 1, routines: [{ id: 'broken', steps: [] }] }), 'utf8');
   assert.throws(() => new BoundedRoutineStore({ filePath: badRecFile }), /invalid step count/i);
 
-  // Round 4 fixes: network-path `//` & oversized userinfo stripped from urlPattern, duplicate canonical IDs & oversized/corrupt revision prefixes rejected on load!
+  // Round 4 & 5 fixes: network-path `//`, embedded `://` in pathname, & oversized userinfo stripped from both sanitizers!
   assert.equal(sanitizeUrlPattern('//user:secret@example.test/path/*?q=1#x'), '//example.test/path/*');
+  assert.equal(sanitizeUrlPattern('//user:secret@example.test/path/https://other.test/*?q=1#x'), '//example.test/path/https://other.test/*');
+  assert.equal(sanitizeUrlForStorage('//user:secret@example.test/path/https://other.test/*?q=1#x'), '//example.test/path/https://other.test/*');
   assert.equal(sanitizeUrlPattern(`https://${'u'.repeat(1500)}:supersecret@example.test/orders/*?token=1`), 'https://example.test/orders/*');
 
   const dupIdFile = path.join(tmpDir, 'dup-id.json');

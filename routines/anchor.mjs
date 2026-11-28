@@ -76,13 +76,17 @@ export function extractOriginPath(rawUrl) {
   }
 }
 
+const SCHEME_PREFIX_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const AUTHORITY_PREFIX_RE = /^(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\//;
+
 export function extractOrigin(rawUrl) {
   if (!rawUrl) return '';
   const str = String(rawUrl).trim();
-  const schemeIdx = str.indexOf('://');
-  if (schemeIdx > 0) {
-    const slashIdx = str.indexOf('/', schemeIdx + 3);
-    const authority = slashIdx === -1 ? str.slice(schemeIdx + 3) : str.slice(schemeIdx + 3, slashIdx);
+  const schemeMatch = SCHEME_PREFIX_RE.exec(str);
+  if (schemeMatch) {
+    const rest = str.slice(schemeMatch[0].length);
+    const slashIdx = rest.search(/[\\/?#]/);
+    const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
     if (authority.includes('*')) return '';
   }
   try {
@@ -158,17 +162,10 @@ export function sanitizeUrlPattern(rawPattern) {
   const str = String(rawPattern ?? '').trim();
   if (!str) return '';
   const noFragOrQuery = str.split(/[?#]/)[0];
-  const schemeIdx = noFragOrQuery.indexOf('://');
-  let prefix = '';
-  let rest = '';
-  if (schemeIdx > 0) {
-    prefix = noFragOrQuery.slice(0, schemeIdx + 3);
-    rest = noFragOrQuery.slice(schemeIdx + 3);
-  } else if (noFragOrQuery.startsWith('//')) {
-    prefix = '//';
-    rest = noFragOrQuery.slice(2);
-  }
-  if (prefix) {
+  const authMatch = AUTHORITY_PREFIX_RE.exec(noFragOrQuery);
+  if (authMatch) {
+    const prefix = authMatch[0];
+    const rest = noFragOrQuery.slice(prefix.length);
     const slashIdx = rest.search(/[\\/]/);
     const rawAuth = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
     const pathPart = slashIdx === -1 ? '' : rest.slice(slashIdx);
@@ -181,9 +178,10 @@ export function sanitizeUrlPattern(rawPattern) {
 function normalizeUrlPattern(pattern) {
   const raw = String(pattern ?? '').trim();
   if (!raw) return '';
-  const schemeIdx = raw.indexOf('://');
-  if (schemeIdx > 0) {
-    const slashAfterOrigin = raw.indexOf('/', schemeIdx + 3);
+  const schemeMatch = SCHEME_PREFIX_RE.exec(raw);
+  if (schemeMatch) {
+    const prefixLen = schemeMatch[0].length;
+    const slashAfterOrigin = raw.indexOf('/', prefixLen);
     if (slashAfterOrigin === -1) return `${raw}/`;
     const originPart = raw.slice(0, slashAfterOrigin);
     const rawPath = raw.slice(slashAfterOrigin).split(/[?#]/)[0];
