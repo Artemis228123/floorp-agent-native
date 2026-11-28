@@ -69,19 +69,21 @@ function validateAddonInstallPath(filePath, temporary) {
   if (typeof filePath !== 'string' || filePath.trim() === '' || filePath.includes('\0')) {
     throw new Error('Add-on filePath must be a non-empty local path without null bytes');
   }
+  const isWin = String(Services.appinfo?.OS ?? '') === 'WINNT';
   // Block UNC / SMB / Win32 device namespace paths (`\\server\share`, `//server/share`, `\\?\`, `\\.\`)
   if (/^(?:\\\\|\/\/)/.test(filePath)) {
     throw new Error('Add-on filePath must be a local filesystem path (UNC/network/device paths are forbidden)');
   }
-  const isAbsoluteLocal = /^[A-Za-z]:[\\/]/.test(filePath) || filePath.startsWith('/');
+  const isAbsoluteLocal = isWin ? /^[A-Za-z]:[\\/]/.test(filePath) : filePath.startsWith('/');
   if (!isAbsoluteLocal) {
     throw new Error('Add-on filePath must be an absolute local path');
   }
-  const normalized = filePath.replace(/\\/g, '/');
-  if (normalized.split('/').includes('..')) {
+  // Check parent traversal using native OS separator (never treat literal `\` as separator on POSIX!)
+  const segments = isWin ? filePath.split(/[\\/]/) : filePath.split('/');
+  if (segments.includes('..')) {
     throw new Error('Add-on filePath must not contain parent-directory traversal ("..")');
   }
-  if (!temporary && !/\.xpi$/i.test(normalized)) {
+  if (!temporary && !/\.xpi$/i.test(filePath)) {
     throw new Error('Permanent add-on installation requires a .xpi package path');
   }
 
@@ -105,12 +107,12 @@ function validateAddonInstallPath(filePath, temporary) {
   if (roots.length === 0) {
     throw new Error(`Add-on install blocked: set string pref "${ALLOWED_ADDON_DIRS_PREF}" to a semicolon-separated list of trusted local directories first`);
   }
-  // Preserve exact case on case-sensitive Unix filesystems; only fold case on Windows/macOS
-  const osName = String(Services.appinfo?.OS ?? '');
-  const caseInsensitive = osName === 'WINNT' || osName === 'Darwin';
+  // Native filesystem containment: preserve literal backslashes and exact case on all non-Windows OSes (including macOS)
+  const sep = isWin ? '\\' : '/';
   const norm = (p) => {
-    const s = String(p).replace(/\\/g, '/').replace(/\/+$/, '');
-    return caseInsensitive ? s.toLowerCase() : s;
+    const raw = String(p);
+    if (isWin) return raw.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+    return raw === '/' ? '/' : raw.replace(/\/+$/, '');
   };
   const canonicalPath = norm(file.path);
   const inAllowedRoot = roots.some((root) => {
@@ -119,7 +121,9 @@ function validateAddonInstallPath(filePath, temporary) {
       rf.normalize();
       if (rf.exists() && rf.isSymlink()) return false;
       const base = norm(rf.path);
-      return canonicalPath === base || canonicalPath.startsWith(`${base}/`);
+      if (!base) return false;
+      if (!isWin && base === '/') return canonicalPath.startsWith('/');
+      return canonicalPath === base || canonicalPath.startsWith(`${base}${sep}`);
     } catch {
       return false;
     }

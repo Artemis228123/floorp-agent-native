@@ -158,18 +158,29 @@ export function normalizeCookieParams(method, params = {}) {
 
 /**
  * Filesystem-aware canonical containment check for add-on install paths.
- * Preserves exact case on case-sensitive Unix filesystems; only folds case on Win32/Darwin.
+ * Uses native OS path semantics:
+ *  - On Windows (`win32`): compares normalized backslash paths case-insensitively.
+ *  - On POSIX (`linux`, `darwin`, etc.): preserves literal backslashes in filenames and
+ *    always enforces exact case sensitivity (never folds case on Darwin volumes).
  */
-export function isPathWithinRoots(canonicalFilePath, canonicalRoots, caseInsensitive = (process.platform === 'win32' || process.platform === 'darwin')) {
+export function isPathWithinRoots(canonicalFilePath, canonicalRoots, platform = process.platform) {
+  const isWin = platform === 'win32';
   const norm = (p) => {
-    const slash = String(p).replace(/\\/g, '/').replace(/\/+$/, '');
-    return caseInsensitive ? slash.toLowerCase() : slash;
+    const raw = String(p);
+    if (isWin) {
+      const cleaned = raw.replace(/\//g, '\\').replace(/\\+$/, '');
+      return cleaned.toLowerCase();
+    }
+    if (raw === '/') return '/';
+    return raw.replace(/\/+$/, '');
   };
+  const sep = isWin ? '\\' : '/';
   const target = norm(canonicalFilePath);
   return canonicalRoots.some((root) => {
     const base = norm(root);
     if (!base) return false;
-    return target === base || target.startsWith(`${base}/`);
+    if (!isWin && base === '/') return target.startsWith('/');
+    return target === base || target.startsWith(`${base}${sep}`);
   });
 }
 

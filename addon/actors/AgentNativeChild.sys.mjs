@@ -62,6 +62,30 @@ function estimateTokensCompact(text) {
   return Math.max(1, Math.ceil(String(text).length / 4));
 }
 
+/**
+ * Bounded incremental text collector using SHOW_TEXT TreeWalker:
+ * NEVER materializes an element's entire `.textContent` subtree string, and strictly
+ * enforces BOTH a shared descendant visit budget and a per-node character cap.
+ */
+function collectBoundedText(doc, rootEl, maxChars, visitBudget) {
+  if (!rootEl || maxChars <= 0 || visitBudget.remaining <= 0) return '';
+  if (typeof doc.createTreeWalker !== 'function') return '';
+  const tw = doc.createTreeWalker(rootEl, 4 /* NodeFilter.SHOW_TEXT */);
+  const parts = [];
+  let collected = 0;
+  let tn;
+  while (collected < maxChars && visitBudget.remaining > 0 && (tn = tw.nextNode())) {
+    visitBudget.remaining--;
+    const val = tn.nodeValue;
+    if (!val) continue;
+    const room = maxChars - collected;
+    const piece = val.length <= room ? val : val.slice(0, room);
+    parts.push(piece);
+    collected += piece.length;
+  }
+  return parts.join('').replace(/\s+/g, ' ').trim();
+}
+
 export class AgentNativeChild extends JSWindowActorChild {
   #epoch = 0;
   #refToWeak = new Map(); // ref -> WeakRef<Element>
@@ -104,17 +128,18 @@ export class AgentNativeChild extends JSWindowActorChild {
   #detectHumanGate(doc) {
     const title = (doc.title ?? '').trim();
     const hasChallengeFrame = Boolean(doc.querySelector?.('iframe[src*="turnstile"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .cf-turnstile, .g-recaptcha, .h-captcha'));
-    // Bounded heading scan (never materialize full querySelectorAll('h1, h2') on massive pages)
+    // Bounded heading scan counting BOTH element & text-descendant visits (never reads el.textContent!)
     const headingParts = [];
     const scanRoot = doc.body ?? doc.documentElement;
     if (scanRoot && typeof doc.createTreeWalker === 'function') {
       const walker = doc.createTreeWalker(scanRoot, 1 /* SHOW_ELEMENT */);
-      let seen = 0;
+      const budget = { remaining: 300 };
       let el;
-      while (headingParts.length < 6 && seen++ < 300 && (el = walker.nextNode())) {
+      while (headingParts.length < 6 && budget.remaining > 0 && (el = walker.nextNode())) {
+        budget.remaining--;
         const tag = el.tagName?.toLowerCase();
         if (tag === 'h1' || tag === 'h2') {
-          const txt = (el.textContent ?? '').slice(0, 200).trim();
+          const txt = collectBoundedText(doc, el, 200, budget);
           if (txt) headingParts.push(txt);
         }
       }
@@ -234,20 +259,26 @@ export class AgentNativeChild extends JSWindowActorChild {
       },
     };
     const walker = doc.createTreeWalker(root, 1 /* SHOW_ELEMENT */, filter);
+    const visitBudget = { remaining: MAX_VISITED_DOM_NODES };
     let visited = 0;
     let traversedTextChars = 0;
     let node;
-    while (!truncated && visited++ < MAX_VISITED_DOM_NODES && (node = walker.nextNode())) {
+    while (!truncated && visitBudget.remaining > 0 && (node = walker.nextNode())) {
+      visitBudget.remaining--;
+      visited++;
       const tag = node.tagName.toLowerCase();
       if (/^h[1-6]$/.test(tag)) {
-        const txt = (node.textContent ?? '').slice(0, 512).replace(/\s+/g, ' ').trim();
+        const txt = collectBoundedText(doc, node, 512, visitBudget);
         traversedTextChars += txt.length;
         if (txt) pushBlock(`${'#'.repeat(Number(tag[1]))} ${txt}`);
       } else if (tag === 'tr') {
-        const cells = Array.from(node.children ?? [])
-          .filter(c => c.tagName && /^(?:th|td)$/i.test(c.tagName))
-          .slice(0, 24)
-          .map(c => (c.textContent ?? '').slice(0, 256).replace(/\s+/g, ' ').trim());
+        const cells = [];
+        for (let cell = node.firstElementChild; cell && cells.length < 24 && visitBudget.remaining > 0; cell = cell.nextElementSibling) {
+          visitBudget.remaining--;
+          if (cell.tagName && /^(?:th|td)$/i.test(cell.tagName)) {
+            cells.push(collectBoundedText(doc, cell, 256, visitBudget));
+          }
+        }
         const row = cells.join(' | ');
         traversedTextChars += row.length;
         if (cells.length > 0) pushBlock(`| ${row} |`);
@@ -259,7 +290,7 @@ export class AgentNativeChild extends JSWindowActorChild {
           links.push(`[${idx}] ${href}`);
         }
       } else if (tag === 'p' || tag === 'li' || tag === 'pre') {
-        const txt = (node.textContent ?? '').slice(0, 4096).replace(/\s+/g, ' ').trim();
+        const txt = collectBoundedText(doc, node, 4096, visitBudget);
         traversedTextChars += txt.length;
         if (txt) pushBlock(tag === 'li' ? `- ${txt}` : tag === 'pre' ? `\`\`\`\n${txt}\n\`\`\`` : txt);
       }

@@ -267,6 +267,19 @@ test('Extended primitives: minimized background windows, cookie jar import/expor
   assert.equal(imported.importedCount, 1);
   assert.equal((await runtime.invoke(METHODS.COOKIES_LIST, { cookieStoreId: 'firefox-container-2' })).length, 1);
 
+  // Atomic importJar validation: a jar ending in an unknown store MUST reject with ZERO cookies committed!
+  const beforeFailedJar = (await runtime.invoke(METHODS.COOKIES_LIST, { cookieStoreId: 'firefox-default' })).length;
+  await assert.rejects(
+    runtime.invoke(METHODS.COOKIES_IMPORT_JAR, {
+      cookies: [
+        { name: 'should_not_commit', value: '1', domain: 'atomic.example.test', cookieStoreId: 'firefox-default' },
+        { name: 'bad_store', value: '2', domain: 'atomic.example.test', cookieStoreId: 'firefox-container-999' },
+      ],
+    }),
+    /Unknown container/i,
+  );
+  assert.equal((await runtime.invoke(METHODS.COOKIES_LIST, { cookieStoreId: 'firefox-default' })).length, beforeFailedJar, 'failed importJar must not partially commit earlier cookies');
+
   // Bounded raw HTML escape hatch
   const rawRes = await runtime.invoke(METHODS.PAGE_RAW_HTML, { tabId: 1, maxChars: 1024 });
   assert.equal(rawRes.mode, 'rawHtml');

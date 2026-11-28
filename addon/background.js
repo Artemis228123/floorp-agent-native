@@ -127,11 +127,56 @@ function buildCookieUrl(params) {
   return `${proto}://${host}${pathName}`;
 }
 
+function truncateUtf8Safe(input, maxBytes) {
+  if (!input || maxBytes <= 0) return '';
+  const str = String(input);
+  let used = 0;
+  let endIdx = 0;
+  for (let i = 0; i < str.length; ) {
+    const cp = str.codePointAt(i);
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (used + charBytes > maxBytes) break;
+    used += charBytes;
+    const step = cp > 0xffff ? 2 : 1;
+    i += step;
+    endIdx = i;
+  }
+  return str.slice(0, endIdx);
+}
+
+function estimateTokensBg(text) {
+  if (!text) return 0;
+  return Math.max(1, Math.ceil(String(text).length / 4));
+}
+
+function urlOriginPathBg(rawUrl) {
+  if (!rawUrl) return '';
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return rawUrl.split('#')[0];
+  }
+}
+
+function formatNodeCompactBg(n) {
+  const flags = [];
+  if (n.disabled) flags.push('disabled');
+  if (n.hidden) flags.push('hidden');
+  if (n.obscuredBy) flags.push(`obscured:${n.obscuredBy}`);
+  if (n.checked) flags.push('checked');
+  if (n.redacted) flags.push('password:redacted');
+  else if (n.value) flags.push(`val="${n.value}"`);
+  if (n.href) flags.push(`href="${n.href}"`);
+  return `${n.ref} ${n.role} "${n.label}"${flags.length ? ` [${flags.join(', ')}]` : ''}`;
+}
+
 function computeLiveDiff(prev, next) {
-  const urlChanged = Boolean(prev?.url && next?.url && prev.url.split('#')[0] !== next.url.split('#')[0]);
+  const urlChanged = Boolean(prev?.url && next?.url && urlOriginPathBg(prev.url) !== urlOriginPathBg(next.url));
   const prevGate = Boolean(prev?.humanGate?.detected);
   const nextGate = Boolean(next?.humanGate?.detected);
   const humanGateChanged = prev ? prevGate !== nextGate : nextGate;
+  const fullTokens = estimateTokensBg(next.text);
 
   if (!prev || urlChanged) {
     return {
@@ -147,6 +192,12 @@ function computeLiveDiff(prev, next) {
       removed: [],
       reindexed: [],
       text: next.text,
+      tokenSavingsVsFull: {
+        fullTokens,
+        diffTokens: fullTokens,
+        tokenDelta: 0,
+        reductionPercent: 0,
+      },
     };
   }
 
@@ -196,12 +247,15 @@ function computeLiveDiff(prev, next) {
   const removed = [...leftoverPrevByRef.values()];
 
   const lines = [`diff v${prev.snapshotVersion} -> v${next.snapshotVersion} (${next.url || 'local'})`];
+  if (prev.title !== next.title) lines.push(`~ title: "${next.title}"`);
   if (humanGateChanged) lines.push(nextGate ? '+ ! human_gate_detected: handoff required' : '- ! human_gate_cleared');
-  for (const n of added) lines.push(`+ ${n.ref} ${n.role} "${n.label}"`);
-  for (const c of changed) lines.push(`~ ${c.after.ref} ${c.after.role} "${c.after.label}"`);
+  for (const n of added) lines.push(`+ ${formatNodeCompactBg(n)}`);
+  for (const c of changed) lines.push(`~ ${formatNodeCompactBg(c.after)}`);
   for (const n of removed) lines.push(`- ${n.ref} ${n.role} "${n.label}"`);
   if (reindexed.length > 0) lines.push(`# reindexed: ${reindexed.map(r => `${r.from}->${r.to}`).join(', ')}`);
   if (lines.length === 1) lines.push('= no interactive changes');
+  const text = lines.join('\n');
+  const diffTokens = estimateTokensBg(text);
   return {
     mode: 'diff',
     fullReset: false,
@@ -214,7 +268,13 @@ function computeLiveDiff(prev, next) {
     changed,
     removed,
     reindexed,
-    text: lines.join('\n'),
+    text,
+    tokenSavingsVsFull: {
+      fullTokens,
+      diffTokens,
+      tokenDelta: diffTokens - fullTokens,
+      reductionPercent: fullTokens > 0 ? Number((Math.max(0, fullTokens - diffTokens) / fullTokens * 100).toFixed(2)) : 0,
+    },
   };
 }
 
@@ -228,10 +288,10 @@ function tryFinalizeRequest(rec) {
   }
   harState.inflight.delete(rec.requestId);
 
-  const capturedBytes = rec.bodyBytes;
+  const capturedBytes = rec.capturedBytes;
   let bodyText = '';
-  if (rec.bodyChunks.length > 0) {
-    const merged = new Uint8Array(capturedBytes);
+  if (rec.bodyChunks.length > 0 && !rec.filterErrored) {
+    const merged = new Uint8Array(rec.bodyBytes);
     let offset = 0;
     for (const part of rec.bodyChunks) {
       merged.set(part, offset);
@@ -241,9 +301,9 @@ function tryFinalizeRequest(rec) {
   }
   releaseInflightCapture(rec);
 
-  // Report trustworthy total size when complete or Content-Length is known;
-  // otherwise use HAR 1.2 `-1` unknown size + explicit `_capturedBytes` & `_sizeUnknown`.
-  const exactSizeKnown = rec.filterAttached && !rec.bodyTruncated;
+  // Only treat capturedBytes as exact total size when StreamFilter reached clean onstop without truncation/error/timeout!
+  const captureIncomplete = Boolean(rec.filterErrored || rec.filterTimedOut);
+  const exactSizeKnown = Boolean(rec.filterAttached && rec.filterCompletedCleanly && !rec.bodyTruncated && !captureIncomplete);
   const knownTotalSize = exactSizeKnown
     ? capturedBytes
     : (rec.contentLengthHeader !== null ? rec.contentLengthHeader : -1);
@@ -275,7 +335,8 @@ function tryFinalizeRequest(rec) {
         mimeType: rec.mimeType ?? '',
         ...(bodyText ? { text: bodyText } : {}),
         ...(rec.bodyTruncated ? { _truncated: true } : {}),
-        ...(capturedBytes > 0 ? { _capturedBytes: capturedBytes } : {}),
+        ...(captureIncomplete ? { _captureIncomplete: true } : {}),
+        ...(sizeUnknown || rec.bodyTruncated || captureIncomplete || capturedBytes > 0 ? { _capturedBytes: capturedBytes } : {}),
         ...(sizeUnknown ? { _sizeUnknown: true } : {}),
       },
       redirectURL: rec.redirectURL,
@@ -321,9 +382,13 @@ browser.webRequest.onBeforeRequest.addListener(
       mimeType: '',
       bodyChunks: [],
       bodyBytes: 0,
+      capturedBytes: 0,
       bodyOriginalBytes: 0,
       bodyTruncated: false,
       filterAttached: false,
+      filterCompletedCleanly: false,
+      filterErrored: false,
+      filterTimedOut: false,
       contentLengthHeader: null,
       filter: null,
       httpDone: false,
@@ -390,6 +455,7 @@ browser.webRequest.onHeadersReceived.addListener(
           const take = chunk.byteLength <= room ? chunk : chunk.slice(0, room);
           rec.bodyChunks.push(take);
           rec.bodyBytes += take.byteLength;
+          rec.capturedBytes += take.byteLength;
           harState.inflightCaptureBytes += take.byteLength;
           if (chunk.byteLength > room) rec.bodyTruncated = true;
         } else {
@@ -407,11 +473,15 @@ browser.webRequest.onHeadersReceived.addListener(
       };
       filter.onstop = () => {
         rec.filter = null;
+        if (!rec.bodyTruncated && !rec.filterErrored && !rec.filterTimedOut) {
+          rec.filterCompletedCleanly = true;
+        }
         rec.filterDone = true;
         try { filter.close(); } catch {}
         tryFinalizeRequest(rec);
       };
       filter.onerror = () => {
+        rec.filterErrored = true;
         releaseInflightCapture(rec);
         rec.filterDone = true;
         tryFinalizeRequest(rec);
@@ -436,6 +506,8 @@ function markHttpFinished(details, statusOverride = 0) {
   rec.httpDone = true;
   if (!rec.filterDone && !rec.finalizeTimer) {
     rec.finalizeTimer = setTimeout(() => {
+      rec.filterTimedOut = true;
+      releaseInflightCapture(rec);
       rec.filterDone = true;
       tryFinalizeRequest(rec);
     }, 5000);
@@ -683,17 +755,29 @@ async function handleRpc(req) {
       }
       case 'cookies.importJar': {
         const rawList = Array.isArray(params.cookies) ? params.cookies : [];
-        // Pre-validate and normalize every cookie BEFORE mutating the first cookie
-        const prepared = rawList.map((c) => ({
-          url: buildCookieUrl(c),
-          name: String(c.name ?? ''),
-          value: String(c.value ?? ''),
-          ...(c.domain ? { domain: String(c.domain) } : {}),
-          path: String(c.path ?? '/'),
-          secure: Boolean(c.secure ?? true),
-          httpOnly: Boolean(c.httpOnly ?? false),
-          storeId: String(params.cookieStoreId ?? c.cookieStoreId ?? 'firefox-default'),
-        }));
+        // Pre-validate EVERY cookie & confirm every destination store exists BEFORE mutating the first cookie!
+        const knownStores = new Set(['firefox-default']);
+        const stores = await browser.cookies.getAllCookieStores().catch(() => []);
+        for (const s of stores) if (s?.id) knownStores.add(String(s.id));
+        const identities = await browser.contextualIdentities.query({}).catch(() => []);
+        for (const ci of identities) if (ci?.cookieStoreId) knownStores.add(String(ci.cookieStoreId));
+
+        const prepared = rawList.map((c) => {
+          const storeId = String(params.cookieStoreId ?? c.cookieStoreId ?? 'firefox-default');
+          if (!knownStores.has(storeId)) {
+            throw new Error(`Unknown cookie store: ${storeId}`);
+          }
+          return {
+            url: buildCookieUrl(c),
+            name: String(c.name ?? ''),
+            value: String(c.value ?? ''),
+            ...(c.domain ? { domain: String(c.domain) } : {}),
+            path: String(c.path ?? '/'),
+            secure: Boolean(c.secure ?? true),
+            httpOnly: Boolean(c.httpOnly ?? false),
+            storeId,
+          };
+        });
         const imported = [];
         for (const details of prepared) {
           const set = await browser.cookies.set(details);
@@ -802,8 +886,32 @@ async function handleRpc(req) {
           matched.push(item);
         }
         const encoder = new TextEncoder();
+        const utf8Len = (obj) => encoder.encode(JSON.stringify(obj)).length;
+        const buildEnv = (entries, nextIdx, measuredBytes) => ({
+          log: { version: '1.2', creator: { name: 'floorp-agent-native', version: '1.2.0' }, entries },
+          pagination: {
+            cursor,
+            nextCursor: nextIdx < matched.length ? nextIdx : null,
+            hasMore: nextIdx < matched.length,
+            totalMatched: matched.length,
+            pageBytes: measuredBytes,
+            maxBytes,
+          },
+        });
+        const fixedMarker = (entry) => ({
+          startedDateTime: String(entry.startedDateTime ?? '').slice(0, 32),
+          time: Number.isFinite(entry.time) ? entry.time : 0,
+          _tabId: entry._tabId ?? null,
+          _cookieStoreId: String(entry._cookieStoreId ?? 'firefox-default').slice(0, 64),
+          _truncatedForTransport: true,
+          _omittedForTransport: true,
+          request: { method: String(entry.request?.method ?? 'GET').slice(0, 16), url: '[OMITTED_FOR_BUDGET]', httpVersion: 'HTTP/1.1', cookies: [], headers: [], queryString: [], headersSize: -1, bodySize: -1 },
+          response: { status: Number.isFinite(entry.response?.status) ? entry.response.status : 0, statusText: '', httpVersion: 'HTTP/1.1', cookies: [], headers: [], content: { size: Number.isFinite(entry.response?.content?.size) ? entry.response.content.size : -1, mimeType: '', _truncatedForTransport: true, _omittedForTransport: true }, redirectURL: '', headersSize: -1, bodySize: -1 },
+          cache: {},
+          timings: { send: 0, wait: 0, receive: 0 },
+        });
+
         const pageEntries = [];
-        let pageBytes = 384; // HAR envelope + pagination metadata overhead
         let idx = cursor;
         for (; idx < matched.length; idx++) {
           const item = matched[idx];
@@ -814,40 +922,40 @@ async function handleRpc(req) {
                 request: { ...item.entry.request, cookies: [], headers: scrubHeaders(item.entry.request.headers) },
                 response: { ...item.entry.response, cookies: [], headers: scrubHeaders(item.entry.response.headers) },
               };
-          let bytes = encoder.encode(JSON.stringify(out)).length + 2;
-          if (pageEntries.length > 0 && pageBytes + bytes > maxBytes) break;
-          // Budget the first entry too so an oversized captured body never stalls pagination!
-          if (pageEntries.length === 0 && pageBytes + bytes > maxBytes) {
-            const stripped = {
+          const fullBytes = utf8Len(buildEnv([...pageEntries, out], idx + 1, maxBytes));
+          if (pageEntries.length > 0 && fullBytes > maxBytes) break;
+          // Budget the COMPLETE serialized page for the first entry too; fall back to fixed-size marker if needed!
+          if (pageEntries.length === 0 && fullBytes > maxBytes) {
+            const trimmed = {
               ...out,
+              request: { ...out.request, url: String(out.request?.url ?? '').slice(0, 256) },
               response: {
                 ...out.response,
                 content: {
-                  size: out.response.content.size,
-                  mimeType: out.response.content.mimeType,
+                  size: out.response?.content?.size ?? -1,
+                  mimeType: String(out.response?.content?.mimeType ?? '').slice(0, 128),
                   _truncatedForTransport: true,
                 },
               },
             };
-            const baseBytes = encoder.encode(JSON.stringify(stripped)).length + 64;
-            const room = Math.max(0, maxBytes - pageBytes - baseBytes);
-            if (room > 64 && out.response.content?.text) {
-              const rawBytes = encoder.encode(out.response.content.text).slice(0, room);
-              stripped.response.content.text = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
+            const baseBytes = utf8Len(buildEnv([trimmed], idx + 1, maxBytes));
+            const room = maxBytes - baseBytes - 32;
+            if (room > 64 && out.response?.content?.text) {
+              trimmed.response.content.text = truncateUtf8Safe(out.response.content.text, room);
+              if (utf8Len(buildEnv([trimmed], idx + 1, maxBytes)) > maxBytes) {
+                delete trimmed.response.content.text;
+                trimmed.response.content._omittedForTransport = true;
+              }
             } else {
-              stripped.response.content._omittedForTransport = true;
+              trimmed.response.content._omittedForTransport = true;
             }
-            out = stripped;
-            bytes = encoder.encode(JSON.stringify(out)).length + 2;
+            out = utf8Len(buildEnv([trimmed], idx + 1, maxBytes)) <= maxBytes ? trimmed : fixedMarker(out);
           }
           pageEntries.push(out);
-          pageBytes += bytes;
         }
-        const hasMore = idx < matched.length;
-        result = {
-          log: { version: '1.2', creator: { name: 'floorp-agent-native', version: '1.2.0' }, entries: pageEntries },
-          pagination: { cursor, nextCursor: hasMore ? idx : null, hasMore, totalMatched: matched.length, pageBytes, maxBytes },
-        };
+        result = buildEnv(pageEntries, idx, 0);
+        result.pagination.pageBytes = utf8Len(result);
+        result.pagination.pageBytes = utf8Len(result); // Converges exact digit width
         break;
       }
       case 'har.clear': {

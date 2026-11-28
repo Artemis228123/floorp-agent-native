@@ -109,4 +109,29 @@ test('BoundedHarRingBuffer enforces caps, rejects NaN configs, truncates multi-b
   assert.equal(p2.log.entries.length, 1);
   assert.equal(p2.log.entries[0].request.url, 'https://cdn.example.test/small.json');
   assert.equal(p2.pagination.hasMore, false);
+
+  // Adversarial oversized MIME type (6,000 chars) + huge headers MUST still stay strictly <= 4096 bytes via fixed truncation marker!
+  const advRing = new BoundedHarRingBuffer({ maxEntries: 10, maxTotalBytes: 1024 * 1024, maxBodyBytesPerEntry: 32 * 1024 });
+  advRing.record({
+    tabId: 2,
+    cookieStoreId: 'firefox-default',
+    method: 'GET',
+    url: `https://adv.example.test/${'u'.repeat(3000)}`,
+    status: 200,
+    responseMimeType: `application/json; extra=${'m'.repeat(6000)}`,
+    responseHeaders: Array.from({ length: 40 }, (_, k) => ({ name: `X-Big-${k}`, value: 'h'.repeat(200) })),
+    responseBody: '{"a":1}',
+  });
+  advRing.record({ tabId: 2, cookieStoreId: 'firefox-default', method: 'GET', url: 'https://adv.example.test/next', status: 200, responseBody: 'N'.repeat(3200) });
+  const advPage1 = advRing.exportHar({ cursor: 0, maxBytes: 4096 });
+  const actualAdvBytes = Buffer.byteLength(JSON.stringify(advPage1), 'utf8');
+  assert.ok(actualAdvBytes <= 4096, `Adversarial entry exceeded 4096 bytes: ${actualAdvBytes}`);
+  assert.equal(advPage1.pagination.pageBytes, actualAdvBytes);
+  assert.equal(advPage1.log.entries.length, 1);
+  assert.equal(advPage1.log.entries[0]._omittedForTransport, true);
+  assert.equal(advPage1.pagination.hasMore, true);
+  assert.equal(advPage1.pagination.nextCursor, 1);
+  const advPage2 = advRing.exportHar({ cursor: advPage1.pagination.nextCursor, maxBytes: 4096 });
+  assert.ok(Buffer.byteLength(JSON.stringify(advPage2), 'utf8') <= 4096);
+  assert.equal(advPage2.log.entries[0].request.url, 'https://adv.example.test/next');
 });

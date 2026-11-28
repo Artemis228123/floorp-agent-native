@@ -40,7 +40,7 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(apiSource, /AddonManager/, 'api.js must expose native AddonManager');
   assert.match(apiSource, /validateAddonInstallPath/, 'api.js must validate addon install paths');
   assert.match(apiSource, /allowedAddonDirs/, 'api.js must enforce allowlisted addon dirs');
-  assert.match(apiSource, /Services\.appinfo\?\.OS/, 'api.js must preserve case sensitivity on Linux filesystems');
+  assert.match(apiSource, /Services\.appinfo\?\.OS\s*\?\?\s*''\)\s*===\s*'WINNT'/, 'api.js must preserve exact case and literal backslashes on all non-Windows filesystems including Darwin');
   assert.match(apiSource, /Refusing to disable active agent-native/, 'api.js must prevent self-lockout disable');
 
   const childActor = readFileSync(path.join(ROOT, 'addon', 'actors', 'AgentNativeChild.sys.mjs'), 'utf8');
@@ -49,8 +49,9 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(childActor, /return 2;.*FILTER_REJECT/, 'TreeWalker filter must use FILTER_REJECT (2) to prune script/style subtrees');
   assert.match(childActor, /baseVal/, 'child actor must handle SVGAnimatedString href.baseVal');
   assert.match(childActor, /password:redacted/, 'child actor must redact password input values');
+  assert.match(childActor, /function collectBoundedText/, 'child actor must use SHOW_TEXT TreeWalker budget for text extraction');
   const childNoComments = childActor.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
-  assert.doesNotMatch(childNoComments, /root\.textContent|' '\.repeat\(|querySelectorAll\?\.\('h1, h2'\)/, 'child actor must not materialize unbounded DOM textContent or heading arrays');
+  assert.doesNotMatch(childNoComments, /\.textContent\b|' '\.repeat\(|querySelectorAll\?\.\('h1, h2'\)|Array\.from\(node\.children/, 'child actor must not materialize unbounded DOM textContent, children arrays, or heading arrays');
   assert.match(childActor, /Action "select" requires a <select>\/combobox control/, 'child actor must restrict select action to selection controls');
   assert.match(childActor, /pagehide/, 'child actor must clear refs on pagehide');
   assert.match(childActor, /didDestroy\(\)/, 'child actor must clean up on didDestroy');
@@ -66,8 +67,14 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(bgSource, /safePostReply/, 'background.js must bind replies to the originating port instance');
   assert.match(bgSource, /computeLiveDiff/, 'background.js must support live page.diff');
   assert.match(bgSource, /const stableKey =/, 'background.js computeLiveDiff must match by stableKey + reindexed');
-  assert.match(bgSource, /_truncatedForTransport/, 'background.js har.export must budget oversized first entries');
+  assert.match(bgSource, /tokenSavingsVsFull/, 'background.js computeLiveDiff must emit tokenSavingsVsFull parity');
+  assert.match(bgSource, /fixedMarker/, 'background.js har.export must bound full serialized page with fixed truncation marker');
+  assert.match(bgSource, /function truncateUtf8Safe/, 'background.js har.export must use codepoint-safe UTF-8 truncation');
+  assert.match(bgSource, /filterCompletedCleanly/, 'background.js HAR finalization must track clean filter EOF explicitly');
+  assert.match(bgSource, /filterErrored/, 'background.js HAR finalization must track filter errors explicitly');
+  assert.match(bgSource, /filterTimedOut/, 'background.js HAR finalization must track timeout finalization explicitly');
   assert.match(bgSource, /_sizeUnknown/, 'background.js HAR finalization must report unknown transfer sizes explicitly');
+  assert.match(bgSource, /getAllCookieStores/, 'background.js cookies.importJar must validate store existence before first cookie write');
   assert.doesNotMatch(bgSource, /item\.byteSize/, 'background.js har.clear must sum item.bytes (never undefined item.byteSize)');
   assert.match(bgSource, /case 'page\.peekSnapshot':[\s\S]*?unavailable: true/, 'background.js page.peekSnapshot must stay passive on cold cache');
 

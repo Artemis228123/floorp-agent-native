@@ -35,24 +35,29 @@ function safeTokenEquals(expected, actual) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export function defaultUnixRuntimeDir() {
-  const xdg = process.env.XDG_RUNTIME_DIR;
-  const base = xdg && xdg.trim()
-    ? path.join(xdg, 'floorp-agent-native')
-    : path.join(os.homedir(), '.local', 'state', 'floorp-agent-native');
-  ensureOwnerPrivateDir(base, true);
-  return base;
-}
-
-function ensureOwnerPrivateDir(dir, allowCreateAndHarden) {
-  const existed = existsSync(dir);
-  if (!existed) {
-    if (!allowCreateAndHarden) {
-      throw new Error(`IPC socket parent directory does not exist: ${dir}`);
+function ensureOwnerPrivateDir(dir, allowCreateFinal) {
+  // Verify immediate parent is not a symlink and cannot be arbitrarily replaced by non-owners
+  const parentDir = path.dirname(dir);
+  if (parentDir && parentDir !== dir && existsSync(parentDir)) {
+    const pStat = lstatSync(parentDir);
+    if (pStat.isSymbolicLink() || !pStat.isDirectory()) {
+      throw new Error(`IPC parent directory must be a real directory (not symlink): ${parentDir}`);
     }
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    chmodSync(dir, 0o700);
+    const worldWritableNoSticky = (pStat.mode & 0o002) !== 0 && (pStat.mode & 0o1000) === 0;
+    if (worldWritableNoSticky) {
+      throw new Error(`IPC parent directory is world-writable without sticky bit: ${parentDir}`);
+    }
   }
+
+  // Create only the final directory with mode 0o700; NEVER chmod by pathname on existing directories!
+  if (allowCreateFinal) {
+    try {
+      mkdirSync(dir, { mode: 0o700 });
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+    }
+  }
+
   const stat = lstatSync(dir);
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     throw new Error(`IPC socket parent must be a real directory (not symlink): ${dir}`);
@@ -63,6 +68,22 @@ function ensureOwnerPrivateDir(dir, allowCreateAndHarden) {
   if ((stat.mode & 0o077) !== 0) {
     throw new Error(`IPC socket parent directory has unsafe group/other permissions (${(stat.mode & 0o777).toString(8)}); require 0700: ${dir}`);
   }
+}
+
+export function defaultUnixRuntimeDir() {
+  const xdg = process.env.XDG_RUNTIME_DIR;
+  let base;
+  if (xdg && xdg.trim()) {
+    base = path.join(xdg, 'floorp-agent-native');
+  } else {
+    const stateParent = path.join(os.homedir(), '.local', 'state');
+    if (!existsSync(stateParent)) {
+      mkdirSync(stateParent, { recursive: true, mode: 0o700 });
+    }
+    base = path.join(stateParent, 'floorp-agent-native');
+  }
+  ensureOwnerPrivateDir(base, true);
+  return base;
 }
 
 export function defaultIpcEndpoint(sessionId = 'default') {
@@ -218,9 +239,8 @@ export async function startIpcDaemon(runtime, options = {}) {
 
   if (process.platform !== 'win32') {
     const dir = path.dirname(endpoint);
-    // For custom endpoints, NEVER chmod a pre-existing shared dir; require it already be owner-private 0o700
-    // (or create it fresh as 0o700 when it does not yet exist).
-    ensureOwnerPrivateDir(dir, !isCustomEndpoint || !existsSync(dir));
+    // Create final dir with 0o700 (handling EEXIST safely without pathname chmod) and strictly verify owner + 0o700
+    ensureOwnerPrivateDir(dir, true);
 
     // Serialize stale-socket probe/unlink + listen using an exclusive lock file inside the owner-private dir
     const lockPath = `${endpoint}.bindlock`;

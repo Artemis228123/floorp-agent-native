@@ -182,9 +182,17 @@ test('JSON-RPC request validation and least-privilege capability policy enforce 
   assert.equal(normSet.cookieStoreId, 'firefox-container-1');
   assert.equal('storeId' in normSet, false, 'normalized cookie params must drop storeId alias');
 
-  // Case-sensitive filesystem containment check rejects case-distinct sibling root on Unix
-  assert.equal(isPathWithinRoots('/Trusted/evil.xpi', ['/trusted'], false), false);
-  assert.equal(isPathWithinRoots('/trusted/ok.xpi', ['/trusted'], false), true);
+  // Native filesystem containment checks:
+  //  - Reject case-distinct sibling on BOTH Linux AND Darwin (case-sensitive APFS volumes!)
+  //  - Preserve literal backslashes on POSIX (sibling `/trusted\evil.xpi` is NOT inside `/trusted`)
+  //  - Fold case & normalize slashes on Windows
+  assert.equal(isPathWithinRoots('/Trusted/evil.xpi', ['/trusted'], 'linux'), false);
+  assert.equal(isPathWithinRoots('/Trusted/evil.xpi', ['/trusted'], 'darwin'), false);
+  assert.equal(isPathWithinRoots('/trusted\\evil.xpi', ['/trusted'], 'linux'), false);
+  assert.equal(isPathWithinRoots('/trusted\\evil.xpi', ['/trusted'], 'darwin'), false);
+  assert.equal(isPathWithinRoots('/trusted/ok.xpi', ['/trusted'], 'linux'), true);
+  assert.equal(isPathWithinRoots('C:\\Trusted\\ok.xpi', ['c:/trusted'], 'win32'), true);
+  assert.equal(isPathWithinRoots('C:\\TrustedSibling\\evil.xpi', ['C:\\Trusted'], 'win32'), false);
 
   assert.equal(policy.canInvoke(METHODS.HAR_CLEAR, {}).allowed, false, 'unscoped har.clear must be denied inside container scope');
   assert.equal(policy.canInvoke(METHODS.HAR_CLEAR, { cookieStoreId: 'firefox-container-1' }).allowed, true);

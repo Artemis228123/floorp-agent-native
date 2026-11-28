@@ -66,11 +66,11 @@ function validateAddonPath(filePath, temporary, allowedAddonDirs = []) {
   if (/^(?:\\\\|\/\/)/.test(filePath)) {
     throw new Error('Add-on filePath must be a local filesystem path (UNC/network/device paths are forbidden)');
   }
-  const normalized = filePath.replace(/\\/g, '/');
-  if (normalized.split('/').includes('..')) {
+  const segments = process.platform === 'win32' ? filePath.split(/[\\/]/) : filePath.split('/');
+  if (segments.includes('..')) {
     throw new Error('Add-on filePath must not contain parent-directory traversal ("..")');
   }
-  if (!temporary && !/\.xpi$/i.test(normalized)) {
+  if (!temporary && !/\.xpi$/i.test(filePath)) {
     throw new Error('Permanent add-on installation requires a .xpi package path');
   }
   if (allowedAddonDirs.length > 0) {

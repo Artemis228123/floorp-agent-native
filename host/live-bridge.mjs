@@ -51,11 +51,11 @@ function checkSessionAddonRoots(filePath, temporary, sessionRoots) {
   if (/^(?:\\\\|\/\/)/.test(filePath)) {
     return 'Add-on filePath must be a local filesystem path (UNC/network/device paths are forbidden)';
   }
-  const normalized = filePath.replace(/\\/g, '/');
-  if (normalized.split('/').includes('..')) {
+  const segments = process.platform === 'win32' ? filePath.split(/[\\/]/) : filePath.split('/');
+  if (segments.includes('..')) {
     return 'Add-on filePath must not contain parent-directory traversal ("..")';
   }
-  if (!temporary && !/\.xpi$/i.test(normalized)) {
+  if (!temporary && !/\.xpi$/i.test(filePath)) {
     return 'Permanent add-on installation requires a .xpi package path';
   }
   let canonicalTarget = path.resolve(filePath);

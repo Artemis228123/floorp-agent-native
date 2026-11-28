@@ -193,9 +193,60 @@ export class BoundedHarRingBuffer {
       matching.push(item);
     }
 
+    const buildEnvelope = (entries, nextIdx, measuredBytes) => ({
+      log: {
+        version: '1.2',
+        creator: { name: 'floorp-agent-native', version: '1.2.0' },
+        entries,
+      },
+      pagination: {
+        cursor,
+        nextCursor: nextIdx < matching.length ? nextIdx : null,
+        hasMore: nextIdx < matching.length,
+        totalMatched: matching.length,
+        pageBytes: measuredBytes,
+        maxBytes,
+      },
+    });
+
+    const fixedTruncationMarker = (entry) => ({
+      startedDateTime: String(entry.startedDateTime ?? '').slice(0, 32),
+      time: Number.isFinite(entry.time) ? entry.time : 0,
+      _tabId: entry._tabId ?? null,
+      _cookieStoreId: String(entry._cookieStoreId ?? 'firefox-default').slice(0, 64),
+      _truncatedForTransport: true,
+      _omittedForTransport: true,
+      request: {
+        method: String(entry.request?.method ?? 'GET').slice(0, 16),
+        url: '[OMITTED_FOR_BUDGET]',
+        httpVersion: 'HTTP/1.1',
+        cookies: [],
+        headers: [],
+        queryString: [],
+        headersSize: -1,
+        bodySize: -1,
+      },
+      response: {
+        status: Number.isFinite(entry.response?.status) ? entry.response.status : 0,
+        statusText: '',
+        httpVersion: 'HTTP/1.1',
+        cookies: [],
+        headers: [],
+        content: {
+          size: Number.isFinite(entry.response?.content?.size) ? entry.response.content.size : -1,
+          mimeType: '',
+          _truncatedForTransport: true,
+          _omittedForTransport: true,
+        },
+        redirectURL: '',
+        headersSize: -1,
+        bodySize: -1,
+      },
+      cache: {},
+      timings: { send: 0, wait: 0, receive: 0 },
+    });
+
     const pageEntries = [];
-    const envelopeOverhead = 384; // HAR envelope + pagination metadata overhead
-    let pageBytes = envelopeOverhead;
     let idx = cursor;
     for (; idx < matching.length; idx++) {
       const item = matching[idx];
@@ -206,76 +257,55 @@ export class BoundedHarRingBuffer {
             request: { ...item.entry.request, cookies: [], headers: scrubHeadersForAudit(item.entry.request.headers) },
             response: { ...item.entry.response, cookies: [], headers: scrubHeadersForAudit(item.entry.response.headers) },
           };
-      let entryBytes = byteLengthOf(outEntry) + 2;
-      if (pageEntries.length > 0 && pageBytes + entryBytes > maxBytes) {
+
+      const candidate = [...pageEntries, outEntry];
+      let fullBytes = byteLengthOf(buildEnvelope(candidate, idx + 1, maxBytes));
+      if (pageEntries.length > 0 && fullBytes > maxBytes) {
         break;
       }
-      // Guarantee even a single oversized entry fits strictly inside maxBytes and advances cursor cleanly
-      if (pageEntries.length === 0 && pageBytes + entryBytes > maxBytes) {
-        const stripped = {
+      if (pageEntries.length === 0 && fullBytes > maxBytes) {
+        // Attempt bounded body + metadata trim first, measuring the COMPLETE serialized page
+        const trimmed = {
           ...outEntry,
           request: {
             ...outEntry.request,
-            ...(outEntry.request.postData ? { postData: { mimeType: outEntry.request.postData.mimeType, text: '', _truncatedForTransport: true } } : {}),
+            url: String(outEntry.request?.url ?? '').slice(0, 256),
+            ...(outEntry.request?.postData ? { postData: { mimeType: String(outEntry.request.postData.mimeType ?? '').slice(0, 128), text: '', _truncatedForTransport: true } } : {}),
           },
           response: {
             ...outEntry.response,
             content: {
-              size: outEntry.response.content.size,
-              mimeType: outEntry.response.content.mimeType,
+              size: outEntry.response?.content?.size ?? -1,
+              mimeType: String(outEntry.response?.content?.mimeType ?? '').slice(0, 128),
               _truncatedForTransport: true,
             },
           },
         };
-        const baseBytes = byteLengthOf(stripped) + 64;
-        const bodyBudget = Math.max(0, maxBytes - pageBytes - baseBytes);
-        if (bodyBudget > 64 && outEntry.response.content?.text) {
-          const fit = truncateUtf8Safe(outEntry.response.content.text, bodyBudget);
-          stripped.response.content.text = fit.text;
+        const baseFullBytes = byteLengthOf(buildEnvelope([trimmed], idx + 1, maxBytes));
+        const bodyRoom = maxBytes - baseFullBytes - 32;
+        if (bodyRoom > 64 && outEntry.response?.content?.text) {
+          trimmed.response.content.text = truncateUtf8Safe(outEntry.response.content.text, bodyRoom).text;
+          if (byteLengthOf(buildEnvelope([trimmed], idx + 1, maxBytes)) > maxBytes) {
+            delete trimmed.response.content.text;
+            trimmed.response.content._omittedForTransport = true;
+          }
         } else {
-          stripped.response.content._omittedForTransport = true;
+          trimmed.response.content._omittedForTransport = true;
         }
-        outEntry = stripped;
-        entryBytes = byteLengthOf(outEntry) + 2;
-        if (pageBytes + entryBytes > maxBytes) {
-          // Extreme small maxBytes: trim headers too so transport cap is never violated
-          outEntry = {
-            startedDateTime: outEntry.startedDateTime,
-            time: outEntry.time,
-            _tabId: outEntry._tabId,
-            _cookieStoreId: outEntry._cookieStoreId,
-            _truncatedForTransport: true,
-            request: { method: outEntry.request.method, url: outEntry.request.url.slice(0, 256), headers: [], cookies: [] },
-            response: { status: outEntry.response.status, headers: [], cookies: [], content: { size: outEntry.response.content.size, mimeType: outEntry.response.content.mimeType, _omittedForTransport: true } },
-            cache: {},
-            timings: outEntry.timings,
-          };
-          entryBytes = byteLengthOf(outEntry) + 2;
+        outEntry = trimmed;
+        fullBytes = byteLengthOf(buildEnvelope([outEntry], idx + 1, maxBytes));
+        // If headers/JSON escaping/unbounded fields STILL exceed maxBytes, emit fixed-size marker!
+        if (fullBytes > maxBytes) {
+          outEntry = fixedTruncationMarker(outEntry);
         }
       }
       pageEntries.push(outEntry);
-      pageBytes += entryBytes;
     }
 
-    const hasMore = idx < matching.length;
-    return {
-      log: {
-        version: '1.2',
-        creator: {
-          name: 'floorp-agent-native',
-          version: '1.2.0',
-        },
-        entries: pageEntries,
-      },
-      pagination: {
-        cursor,
-        nextCursor: hasMore ? idx : null,
-        hasMore,
-        totalMatched: matching.length,
-        pageBytes,
-        maxBytes,
-      },
-    };
+    const result = buildEnvelope(pageEntries, idx, 0);
+    result.pagination.pageBytes = byteLengthOf(result);
+    result.pagination.pageBytes = byteLengthOf(result); // Converges exact digit width
+    return result;
   }
 
   clear(filter = {}) {
