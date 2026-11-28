@@ -22,7 +22,6 @@ import {
   openSync,
   readlinkSync,
   rmSync,
-  statSync,
 } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -38,65 +37,85 @@ function safeTokenEquals(expected, actual) {
 }
 
 /**
- * Validate EVERY lexical ancestor AND EVERY intermediate component reached when resolving
- * root-owned symlinks so an untrusted owner or non-sticky writable intermediate parent
- * inside a symlink target path can NEVER escape validation.
+ * Validate EVERY ancestor component in exact POSIX left-to-right kernel lookup order,
+ * expanding root-owned symlinks in-place BEFORE applying any subsequent `..` component
+ * so neither `..` collapsing nor nested symlink indirection can bypass validation.
  */
 export function verifySafeAncestorChain(dir, deps = {}) {
-  const fsExists = deps.existsSync ?? existsSync;
   const fsLstat = deps.lstatSync ?? lstatSync;
-  const fsStat = deps.statSync ?? statSync;
   const fsReadlink = deps.readlinkSync ?? readlinkSync;
   const pathApi = deps.pathApi ?? path;
   const uid = deps.uid !== undefined
     ? deps.uid
     : (typeof process.getuid === 'function' ? process.getuid() : null);
 
-  const startParent = pathApi.dirname(pathApi.resolve(dir));
-  const pending = [startParent];
-  const visited = new Set();
+  const checkDirStat = (p, st) => {
+    if (!st.isDirectory()) {
+      throw new Error(`IPC ancestor is not a directory: ${p}`);
+    }
+    if (uid !== null && st.uid !== 0 && st.uid !== uid) {
+      throw new Error(`IPC ancestor directory is owned by another untrusted UID (${st.uid}): ${p}`);
+    }
+    // Reject ANY group-writable (0o020) OR world-writable (0o002) ancestor unless sticky bit (0o1000) protects entries!
+    const sticky = (st.mode & 0o1000) !== 0;
+    const groupOrWorldWritable = (st.mode & 0o022) !== 0;
+    if (groupOrWorldWritable && !sticky) {
+      throw new Error(`IPC ancestor directory is group/world-writable without sticky bit (${(st.mode & 0o7777).toString(8)}): ${p}`);
+    }
+  };
+
+  // Preserve raw parent segments (do NOT collapse `..` before traversing preceding components!)
+  const rawParent = pathApi.dirname(dir);
+  const absRawParent = pathApi.isAbsolute(rawParent)
+    ? rawParent
+    : `${deps.cwd ?? process.cwd()}/${rawParent}`;
+
+  let current = '/';
+  const rootStat = fsLstat(current);
+  checkDirStat(current, rootStat);
+
+  const segments = absRawParent.split('/').filter(Boolean);
   let symlinkHops = 0;
 
-  while (pending.length > 0) {
-    let cur = pending.pop();
-    while (cur && !visited.has(cur)) {
-      visited.add(cur);
-      let aLstat = null;
-      try {
-        aLstat = fsLstat(cur);
-      } catch (err) {
-        if (err?.code !== 'ENOENT') throw err;
-      }
-      if (aLstat) {
-        if (aLstat.isSymbolicLink()) {
-          if (uid !== null && aLstat.uid !== 0) {
-            throw new Error(`IPC ancestor path is an untrusted symlink: ${cur}`);
-          }
-          if (++symlinkHops > 32) {
-            throw new Error(`Excessive symlink indirection in IPC ancestor chain: ${cur}`);
-          }
-          const linkRaw = fsReadlink(cur);
-          const resolvedTarget = pathApi.resolve(pathApi.dirname(cur), linkRaw);
-          pending.push(resolvedTarget);
-        }
-        const aStat = fsStat(cur);
-        if (!aStat.isDirectory()) {
-          throw new Error(`IPC ancestor is not a directory: ${cur}`);
-        }
-        if (uid !== null && aStat.uid !== 0 && aStat.uid !== uid) {
-          throw new Error(`IPC ancestor directory is owned by another untrusted UID (${aStat.uid}): ${cur}`);
-        }
-        // Reject ANY group-writable (0o020) OR world-writable (0o002) ancestor unless sticky bit (0o1000) protects entries!
-        const sticky = (aStat.mode & 0o1000) !== 0;
-        const groupOrWorldWritable = (aStat.mode & 0o022) !== 0;
-        if (groupOrWorldWritable && !sticky) {
-          throw new Error(`IPC ancestor directory is group/world-writable without sticky bit (${(aStat.mode & 0o7777).toString(8)}): ${cur}`);
-        }
-      }
-      const next = pathApi.dirname(cur);
-      if (next === cur) break;
-      cur = next;
+  while (segments.length > 0) {
+    const seg = segments.shift();
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      current = pathApi.dirname(current);
+      continue;
     }
+
+    const nextPath = current === '/' ? `/${seg}` : `${current}/${seg}`;
+    let st;
+    try {
+      st = fsLstat(nextPath);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        // Non-existent intermediate component; stop descending since existing ancestors are validated
+        break;
+      }
+      throw err;
+    }
+
+    if (st.isSymbolicLink()) {
+      if (uid !== null && st.uid !== 0) {
+        throw new Error(`IPC ancestor path is an untrusted symlink: ${nextPath}`);
+      }
+      if (++symlinkHops > 32) {
+        throw new Error(`Excessive symlink indirection in IPC ancestor chain: ${nextPath}`);
+      }
+      const linkRaw = String(fsReadlink(nextPath));
+      const targetSegs = linkRaw.split('/').filter(Boolean);
+      if (linkRaw.startsWith('/')) {
+        current = '/';
+      }
+      // Expand raw symlink target components in-place BEFORE any remaining segments (including `..`)!
+      segments.unshift(...targetSegs);
+      continue;
+    }
+
+    checkDirStat(nextPath, st);
+    current = nextPath;
   }
 }
 

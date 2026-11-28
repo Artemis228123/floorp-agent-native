@@ -250,20 +250,34 @@ test('verifySafeAncestorChain rejects root-owned symlinks whose target path trav
     /group\/world-writable without sticky bit/i,
   );
 
+  // Root-owned symlink with raw `..` target `/unsafe-mid/../safe-final`:
+  // MUST traverse and reject `/unsafe-mid` (0775) BEFORE applying `..`!
+  const dotdotLstats = {
+    '/': mkStat({ uid: 0, mode: 0o755 }),
+    '/safe': mkStat({ uid: 0, mode: 0o755 }),
+    '/safe/link': mkStat({ uid: 0, mode: 0o777, dir: false, symlink: true }),
+    '/unsafe-mid': mkStat({ uid: 0, mode: 0o775 }),
+    '/safe-final': mkStat({ uid: 1000, mode: 0o755 }),
+  };
+  assert.throws(
+    () => verifySafeAncestorChain('/safe/link/sockdir', {
+      uid: 1000,
+      pathApi: path.posix,
+      lstatSync: getOrThrow(dotdotLstats),
+      readlinkSync: () => '/unsafe-mid/../safe-final',
+    }),
+    /group\/world-writable without sticky bit/i,
+  );
+
   // When every intermediate component along the symlink target is root/owner 0755 -> passes cleanly
   const safeLstats = {
     ...lstats,
-    '/writable-intermediate': mkStat({ uid: 0, mode: 0o755 }),
-  };
-  const safeStats = {
-    ...stats,
     '/writable-intermediate': mkStat({ uid: 0, mode: 0o755 }),
   };
   verifySafeAncestorChain('/safe/link/sockdir', {
     uid: 1000,
     pathApi: path.posix,
     lstatSync: getOrThrow(safeLstats),
-    statSync: getOrThrow(safeStats),
     readlinkSync: () => '/writable-intermediate/ok-target',
   });
 });
