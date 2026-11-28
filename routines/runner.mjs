@@ -23,6 +23,7 @@ import {
   matchUrlPattern,
   resolveSemanticAnchor,
   sanitizeUrlForDiagnostics,
+  sanitizeUrlPattern,
   validateHealedCandidate,
 } from './anchor.mjs';
 
@@ -148,6 +149,20 @@ export class RoutineRunner {
       throw err;
     }
 
+    const suppliedHealRef = typeof params.healRef === 'string' && params.healRef.trim() ? params.healRef.trim() : null;
+    if (suppliedHealRef) {
+      if (paused.pauseReason !== 'awaiting_heal' || !(paused.pausedNodesByRef instanceof Map)) {
+        const err = new Error('healRef is only permitted when resuming an awaiting_heal checkpoint');
+        err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+        throw err;
+      }
+      if (!paused.pausedNodesByRef.has(suppliedHealRef)) {
+        const err = new Error(`Supplied healRef "${suppliedHealRef}" was not present in the paused snapshot`);
+        err.rpcCode = ERROR_CODES.STALE_REF;
+        throw err;
+      }
+    }
+
     const expectedSnapshotVersion = params.expectedSnapshotVersion !== undefined
       ? clampFiniteInt(params.expectedSnapshotVersion, -1, 0, 1_000_000_000, 'expectedSnapshotVersion')
       : undefined;
@@ -176,7 +191,7 @@ export class RoutineRunner {
       healsApplied: paused.healsApplied,
       pendingPatches: paused.pendingPatches,
       llmHealCalls: paused.llmHealCalls,
-      suppliedHealRef: typeof params.healRef === 'string' && params.healRef.trim() ? params.healRef.trim() : null,
+      suppliedHealRef,
       expectedSnapshotVersion,
       pausedSnapshotVersion: paused.pausedSnapshotVersion ?? null,
       pausedNodesByRef: paused.pausedNodesByRef ?? null,
@@ -185,7 +200,8 @@ export class RoutineRunner {
 
   #verifyOriginBinding(routine, step, liveUrl) {
     if (step.allowCrossOrigin === true) return { ok: true, expectedOrigin: '' };
-    const expectedPattern = step.urlPattern || routine.urlPattern;
+    const rawPattern = step.urlPattern || routine.urlPattern;
+    const expectedPattern = sanitizeUrlPattern(rawPattern);
     const isSecretStep = Boolean(step.anchor?.isPassword);
     if (!expectedPattern) {
       if (isSecretStep) {
@@ -229,7 +245,7 @@ export class RoutineRunner {
 
       if (step.kind === 'navigate') {
         const navRes = await this.#dispatch(METHODS.TABS_NAVIGATE, { tabId, url: step.url });
-        stepLog.push({ step: i + 1, id: step.id, kind: 'navigate', url: navRes.url ?? step.url, tier: 0 });
+        stepLog.push({ step: i + 1, id: step.id, kind: 'navigate', url: sanitizeUrlForDiagnostics(navRes.url ?? step.url), tier: 0 });
         continue;
       }
 
@@ -331,11 +347,13 @@ export class RoutineRunner {
           const picked = (latestSnapshot.nodes ?? []).find(n => n.ref === chosenRef);
           if (ctx.pausedNodesByRef) {
             const expectedNode = ctx.pausedNodesByRef.get(chosenRef);
+            const liveHrefPath = picked?.href ? extractHrefPath(picked.href) : '';
             if (!expectedNode || !picked
               || picked.role !== expectedNode.role
               || picked.tag !== expectedNode.tag
               || picked.label !== expectedNode.label
               || String(picked.name ?? '') !== expectedNode.name
+              || liveHrefPath !== expectedNode.hrefPath
               || Boolean(picked.redacted || picked.inputType === 'password') !== expectedNode.isPassword) {
               return this.#failRun(
                 routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls,
@@ -578,7 +596,7 @@ export class RoutineRunner {
         heals: healsApplied.length,
         tokensSaved: tokensSavedEstimate,
         llmTurnsAvoided,
-      }, expectedIncarnationId);
+      }, expectedIncarnationId, finalVersion);
     }
 
     return {
@@ -644,7 +662,7 @@ export class RoutineRunner {
         heals: 0,
         tokensSaved: 0,
         llmTurnsAvoided: 0,
-      }, routine.incarnationId);
+      }, routine.incarnationId, routine.version);
     }
     const err = new Error(message);
     err.rpcCode = code;

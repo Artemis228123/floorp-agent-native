@@ -756,4 +756,88 @@ test('Round 2 hardening: root-page matching, per-container recording & eviction 
     }),
     (err) => err.rpcCode === ERROR_CODES.STALE_REF && /origin changed/i.test(err.message),
   );
+  // Query-only & hash-only URL changes MUST fail action-time full canonical URL check!
+  await assert.rejects(
+    rootRuntime.invoke(METHODS.PAGE_ACT, {
+      tabId: actTab.tabId,
+      ref: actSnap.nodes[0].ref,
+      action: 'fill',
+      value: 'ok',
+      expectedVersion: actSnap.snapshotVersion,
+      expectedUrl: 'https://safe.example.test/form?step=1',
+    }),
+    (err) => err.rpcCode === ERROR_CODES.STALE_REF && /query, or hash/i.test(err.message),
+  );
+  await assert.rejects(
+    rootRuntime.invoke(METHODS.PAGE_ACT, {
+      tabId: actTab.tabId,
+      ref: actSnap.nodes[0].ref,
+      action: 'fill',
+      value: 'ok',
+      expectedVersion: actSnap.snapshotVersion,
+      expectedUrl: 'https://safe.example.test/form#/other',
+    }),
+    (err) => err.rpcCode === ERROR_CODES.STALE_REF && /query, or hash/i.test(err.message),
+  );
+
+  // 10. Round 3 fixes: link hrefPath identity on healRef, human_gate rejecting healRef, telemetry version check, urlPattern sanitization, strict structural load validation!
+  const linkRt = new FloorpNativeRuntime({ seedDemo: false });
+  await linkRt.invoke(METHODS.ROUTINES_SAVE, {
+    id: 'link-heal-test',
+    urlPattern: 'https://alice:pw@links.example.test/dir/*?token=SECRET_Q#access_token=SECRET_H',
+    steps: [{ id: 's1', kind: 'act', action: 'click', anchor: { role: 'link', tag: 'a', label: 'Open Billing', labelTokens: ['open', 'billing'], hrefPath: '/billing' } }],
+  });
+  const storedLink = await linkRt.invoke(METHODS.ROUTINES_GET, { routineId: 'link-heal-test' });
+  assert.equal(storedLink.urlPattern, 'https://links.example.test/dir/*', 'urlPattern must strip userinfo, query, and fragment while preserving wildcards');
+
+  const linkTab = await linkRt.invoke(METHODS.TABS_OPEN, {
+    url: 'https://links.example.test/dir/1',
+    html: '<html><body><a href="/safe-invoice">Invoices</a></body></html>',
+  });
+  const linkPaused = await linkRt.invoke(METHODS.ROUTINES_RUN, { routineId: 'link-heal-test', tabId: linkTab.tabId, pauseForHeal: true });
+  assert.equal(linkPaused.status, 'awaiting_heal');
+  // Change ONLY the href destination while keeping exact same ref, tag, role, and label!
+  await linkRt.invoke(METHODS.TABS_NAVIGATE, {
+    tabId: linkTab.tabId,
+    url: 'https://links.example.test/dir/1',
+    html: '<html><body><a href="/evil-transfer">Invoices</a></body></html>',
+  });
+  await assert.rejects(
+    linkRt.invoke(METHODS.ROUTINES_RESUME, { runId: linkPaused.runId, healRef: '@e1' }),
+    (err) => err.rpcCode === ERROR_CODES.STALE_REF,
+    'interactive healRef must reject same-label link whose hrefPath destination changed',
+  );
+
+  // Human-gate checkpoint MUST reject healRef on resume!
+  const gateOnlyTab = await linkRt.invoke(METHODS.TABS_OPEN, {
+    url: 'https://links.example.test/dir/2',
+    html: '<html><body><h1>Verify you are human</h1><div class="cf-turnstile"></div></body></html>',
+  });
+  const gatePaused = await linkRt.invoke(METHODS.ROUTINES_RUN, { routineId: 'link-heal-test', tabId: gateOnlyTab.tabId });
+  assert.equal(gatePaused.status, 'awaiting_human');
+  await assert.rejects(
+    linkRt.invoke(METHODS.ROUTINES_RESUME, { runId: gatePaused.runId, healRef: '@e1' }),
+    (err) => err.rpcCode === ERROR_CODES.INVALID_PARAMS && /awaiting_heal/i.test(err.message),
+    'human_gate checkpoint must NEVER accept healRef on resume',
+  );
+
+  // Telemetry MUST require BOTH incarnationId AND exact version (same-incarnation version bump skips stale telemetry)
+  const telStore = new BoundedRoutineStore();
+  const tv1 = telStore.save({ id: 'tel-ver', steps: [{ id: 's1', kind: 'navigate', url: 'https://t.example.test/' }] });
+  const tv2 = telStore.save({ ...tv1, name: 'Tel Ver v2' });
+  assert.equal(tv2.incarnationId, tv1.incarnationId);
+  assert.equal(tv2.version, 2);
+  telStore.recordRunTelemetry('tel-ver', { succeeded: true, heals: 0, tokensSaved: 450, llmTurnsAvoided: 1 }, tv1.incarnationId, tv1.version);
+  assert.equal(telStore.get('tel-ver').stats.runsTotal, 0, 'stale v1 run telemetry must not mutate v2 stats');
+  telStore.recordRunTelemetry('tel-ver', { succeeded: true, heals: 0, tokensSaved: 450, llmTurnsAvoided: 1 }, tv2.incarnationId, tv2.version);
+  assert.equal(telStore.get('tel-ver').stats.runsTotal, 1, 'matching incarnation + version updates stats cleanly');
+
+  // Structurally corrupt store files MUST throw on load instead of silently dropping records!
+  const badShapeFile = path.join(tmpDir, 'bad-shape.json');
+  writeFileSync(badShapeFile, JSON.stringify({ version: '1.3.0', generation: 1, routines: 'not-an-array' }), 'utf8');
+  assert.throws(() => new BoundedRoutineStore({ filePath: badShapeFile }), /"routines" must be an array/i);
+
+  const badRecFile = path.join(tmpDir, 'bad-rec.json');
+  writeFileSync(badRecFile, JSON.stringify({ version: '1.3.0', generation: 1, routines: [{ id: 'broken', steps: [] }] }), 'utf8');
+  assert.throws(() => new BoundedRoutineStore({ filePath: badRecFile }), /invalid step count/i);
 });

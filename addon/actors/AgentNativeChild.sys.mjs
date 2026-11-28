@@ -524,14 +524,17 @@ export class AgentNativeChild extends JSWindowActorChild {
       return { ok: false, code: 'STALE_REF', error: `Element ${ref} is detached or expired; re-snapshot first.` };
     }
 
-    const extractOriginPathLocal = (raw) => {
+    const canonicalFullUrl = (raw) => {
       try {
-        const u = new URL(String(raw));
-        return `${u.origin}${u.pathname.replace(/\/+$/, '') || '/'}`;
+        return new URL(String(raw)).href;
       } catch {
-        return '';
+        return String(raw ?? '');
       }
     };
+
+    // Pin initial password parity for BOTH direct page.act calls AND routine actions
+    const initialPassword = el.tagName?.toLowerCase() === 'input' && String(el.type ?? '').toLowerCase() === 'password';
+    const effectiveExpectedPassword = expectedPassword !== undefined ? Boolean(expectedPassword) : initialPassword;
 
     const verifyActionInvariants = () => {
       if (!el.isConnected || el.ownerDocument !== this.document) {
@@ -546,14 +549,12 @@ export class AgentNativeChild extends JSWindowActorChild {
         }
       }
       if (expectedUrl) {
-        const expPath = extractOriginPathLocal(expectedUrl);
-        const livePath = extractOriginPathLocal(liveHref);
-        if (expPath && livePath !== expPath) {
-          return { ok: false, code: 'STALE_REF', error: 'Same-document route changed before action execution.' };
+        if (canonicalFullUrl(liveHref) !== canonicalFullUrl(expectedUrl)) {
+          return { ok: false, code: 'STALE_REF', error: 'Document URL (origin, path, query, or hash) changed before action execution.' };
         }
       }
       const livePassword = el.tagName?.toLowerCase() === 'input' && String(el.type ?? '').toLowerCase() === 'password';
-      if (expectedPassword !== undefined && livePassword !== Boolean(expectedPassword)) {
+      if (livePassword !== effectiveExpectedPassword) {
         return { ok: false, code: 'STALE_REF', error: 'Target control password state changed before action execution.' };
       }
       return { ok: true, livePassword };
@@ -573,7 +574,7 @@ export class AgentNativeChild extends JSWindowActorChild {
       };
     }
 
-    const redactResponse = Boolean(_sensitiveStep || expectedPassword || preCheck.livePassword);
+    const redactResponse = Boolean(_sensitiveStep || effectiveExpectedPassword || preCheck.livePassword);
 
     if (action === 'click') {
       el.focus();
@@ -584,34 +585,43 @@ export class AgentNativeChild extends JSWindowActorChild {
     }
     if (action === 'fill') {
       el.focus();
-      // Revalidate origin, route, connectivity, and password parity AFTER focus() handler runs!
+      // Revalidate origin, full URL, connectivity, and password parity AFTER focus() handler runs!
       const postFocus = verifyActionInvariants();
       if (!postFocus.ok) return postFocus;
       const postState = this.#checkActionability(el);
       if (!postState.actionable) {
         return { ok: false, code: 'ELEMENT_NOT_ACTIONABLE', error: `Element ${ref} became non-actionable on focus` };
       }
-      el.value = String(value ?? '');
+      const writtenVal = String(value ?? '');
+      el.value = writtenVal;
       const evInit = Cu.cloneInto({ bubbles: true }, this.contentWindow);
       el.dispatchEvent(new this.contentWindow.Event('input', evInit));
       el.dispatchEvent(new this.contentWindow.Event('change', evInit));
       return (redactResponse || postFocus.livePassword)
         ? { ok: true, ref, action, redacted: true }
-        : { ok: true, ref, action, value: el.value };
+        : { ok: true, ref, action, value: writtenVal };
     }
     if (action === 'select') {
-      const tag = el.tagName?.toLowerCase() ?? '';
-      const role = inferRole(el, tag);
-      if (redactResponse || (tag !== 'select' && role !== 'combobox' && role !== 'listbox')) {
+      const checkSelectControl = () => {
+        const tag = el.tagName?.toLowerCase() ?? '';
+        const role = inferRole(el, tag);
+        return !redactResponse && (tag === 'select' || role === 'combobox' || role === 'listbox');
+      };
+      if (!checkSelectControl()) {
+        const tag = el.tagName?.toLowerCase() ?? '';
         return { ok: false, code: 'INVALID_ACTION', error: `Action "select" requires a <select>/combobox control, not <${tag}>` };
       }
       el.focus();
       const postFocus = verifyActionInvariants();
       if (!postFocus.ok) return postFocus;
-      el.value = String(value ?? '');
+      if (postFocus.livePassword || !checkSelectControl()) {
+        return { ok: false, code: 'STALE_REF', error: 'Target control changed away from <select>/combobox during focus' };
+      }
+      const writtenVal = String(value ?? '');
+      el.value = writtenVal;
       const evInit = Cu.cloneInto({ bubbles: true }, this.contentWindow);
       el.dispatchEvent(new this.contentWindow.Event('change', evInit));
-      return { ok: true, ref, action, value: el.value };
+      return { ok: true, ref, action, value: writtenVal };
     }
     if (action === 'check' || action === 'uncheck') {
       const desired = action === 'check';

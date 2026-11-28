@@ -148,6 +148,29 @@ export function sanitizeUrlForDiagnostics(rawUrl) {
   return sanitizeUrlForStorage(rawUrl, { stripAllQuery: true });
 }
 
+/**
+ * Normalize a routine/step `urlPattern` before storing or logging it:
+ *  - Preserves `*` wildcards in the pathname (e.g., `https://ops.example.test/orders/*`)
+ *  - Strips userinfo (`user:pass@`), query strings (`?token=...`), and fragments (`#access_token=...`)
+ *    since `matchUrlPattern` matches `origin + pathname` only.
+ */
+export function sanitizeUrlPattern(rawPattern) {
+  const str = String(rawPattern ?? '').trim().slice(0, 1024);
+  if (!str) return '';
+  const noFragOrQuery = str.split(/[?#]/)[0];
+  const schemeIdx = noFragOrQuery.indexOf('://');
+  if (schemeIdx > 0) {
+    const scheme = noFragOrQuery.slice(0, schemeIdx + 3);
+    const rest = noFragOrQuery.slice(schemeIdx + 3);
+    const slashIdx = rest.indexOf('/');
+    const rawAuth = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+    const pathPart = slashIdx === -1 ? '' : rest.slice(slashIdx);
+    const cleanAuth = rawAuth.includes('@') ? rawAuth.slice(rawAuth.lastIndexOf('@') + 1) : rawAuth;
+    return `${scheme}${cleanAuth}${pathPart}`.slice(0, 256);
+  }
+  return noFragOrQuery.slice(0, 256);
+}
+
 function normalizeUrlPattern(pattern) {
   const raw = String(pattern ?? '').trim();
   if (!raw) return '';

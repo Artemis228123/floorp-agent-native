@@ -274,12 +274,13 @@ export class LiveNativeMessagingBridge {
           this.#rememberTabContainer(Number(t.tabId), t.cookieStoreId);
         }
         const targetTab = tabsReply.result.find(t => t.tabId === Number(normalizedParams.tabId));
-        if (targetTab) {
-          this.#rememberTabContainer(Number(targetTab.tabId), targetTab.cookieStoreId);
-          verifiedCookieStoreId = targetTab.cookieStoreId;
-          if (!this.#policy.isContainerAllowed(targetTab.cookieStoreId)) {
-            return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, `Tab ${targetTab.tabId} belongs to container "${targetTab.cookieStoreId}" outside session scope`);
-          }
+        if (!targetTab) {
+          return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, `Tab ${normalizedParams.tabId} not found in verifiable tab list`);
+        }
+        this.#rememberTabContainer(Number(targetTab.tabId), targetTab.cookieStoreId);
+        verifiedCookieStoreId = targetTab.cookieStoreId;
+        if (!this.#policy.isContainerAllowed(targetTab.cookieStoreId)) {
+          return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, `Tab ${targetTab.tabId} belongs to container "${targetTab.cookieStoreId}" outside session scope`);
         }
       }
 
@@ -347,11 +348,11 @@ export class LiveNativeMessagingBridge {
     this.#tabContainers.set(tabId, String(cookieStoreId).slice(0, 64));
   }
 
-  #resolveAuthoritativeStore(tid, result, verifiedCookieStoreId, fallbackParamStore = null) {
+  #resolveAuthoritativeStore(tid, result, verifiedCookieStoreId) {
+    // Strictly trust ONLY browser-verified ownership (verified tabs.list lookup, browser reply metadata, or previously verified cache)
     const storeId = verifiedCookieStoreId
       ?? (result && typeof result.cookieStoreId === 'string' && result.cookieStoreId ? result.cookieStoreId : null)
-      ?? (Number.isInteger(tid) ? (this.#tabContainers.get(tid) ?? null) : null)
-      ?? (typeof fallbackParamStore === 'string' && fallbackParamStore ? fallbackParamStore : null);
+      ?? (Number.isInteger(tid) ? (this.#tabContainers.get(tid) ?? null) : null);
     if (storeId && Number.isInteger(tid)) {
       this.#rememberTabContainer(tid, storeId);
     }
@@ -363,15 +364,17 @@ export class LiveNativeMessagingBridge {
     if (method === METHODS.TABS_LIST && Array.isArray(result)) {
       for (const t of result.slice(0, 128)) this.#rememberTabContainer(Number(t.tabId), t.cookieStoreId);
     } else if ((method === METHODS.TABS_OPEN || method === METHODS.TABS_OPEN_BG_WINDOW) && result.tabId !== undefined) {
-      this.#rememberTabContainer(Number(result.tabId), result.cookieStoreId ?? params.cookieStoreId ?? null);
+      if (typeof result.cookieStoreId === 'string' && result.cookieStoreId) {
+        this.#rememberTabContainer(Number(result.tabId), result.cookieStoreId);
+      }
     } else if (method === METHODS.TABS_CLOSE) {
       this.#tabSnapshots.delete(Number(params.tabId));
       this.#tabContainers.delete(Number(params.tabId));
     } else if (method === METHODS.TABS_NAVIGATE) {
       const tid = Number(params.tabId);
       this.#tabSnapshots.delete(tid);
-      const storeId = this.#resolveAuthoritativeStore(tid, result, verifiedCookieStoreId, params.cookieStoreId);
-      if (!storeId) return; // Never mis-attribute unknown-container tab to firefox-default!
+      const storeId = this.#resolveAuthoritativeStore(tid, result, verifiedCookieStoreId);
+      if (!storeId) return; // Never trust caller-supplied cookieStoreId or guess firefox-default!
       this.#routineEngine.observeAction({
         kind: 'navigate',
         tabId: tid,
@@ -409,7 +412,7 @@ export class LiveNativeMessagingBridge {
       });
     } else if (method === METHODS.HAR_EXPORT && !params.passive) {
       const tid = Number.isInteger(Number(params.tabId)) && params.tabId !== undefined ? Number(params.tabId) : null;
-      const storeId = this.#resolveAuthoritativeStore(tid, result, verifiedCookieStoreId, params.cookieStoreId);
+      const storeId = this.#resolveAuthoritativeStore(tid, result, verifiedCookieStoreId);
       if (!storeId) return;
       const snap = tid !== null ? this.#tabSnapshots.get(tid) : null;
       // Metadata-only harExport trace event (zero bodies/headers)

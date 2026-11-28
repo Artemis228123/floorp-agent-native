@@ -635,10 +635,12 @@ export class FloorpNativeRuntime {
           throw err;
         }
         if (params.expectedUrl) {
-          const expPath = extractOriginPath(params.expectedUrl);
-          const livePath = extractOriginPath(tab.url);
-          if (expPath && livePath !== expPath) {
-            const err = new Error('Same-document route changed before action execution');
+          let expCanon = String(params.expectedUrl);
+          let liveCanon = String(tab.url);
+          try { expCanon = new URL(expCanon).href; } catch {}
+          try { liveCanon = new URL(liveCanon).href; } catch {}
+          if (liveCanon !== expCanon) {
+            const err = new Error('Document URL (origin, path, query, or hash) changed before action execution');
             err.rpcCode = ERROR_CODES.STALE_REF;
             throw err;
           }

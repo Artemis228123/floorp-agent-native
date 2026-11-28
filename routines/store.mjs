@@ -26,7 +26,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { clampFiniteInt, ERROR_CODES } from '../protocol/schema.mjs';
-import { extractOrigin, isDestructiveLabel, sanitizeUrlForStorage } from './anchor.mjs';
+import { extractOrigin, isDestructiveLabel, sanitizeUrlForStorage, sanitizeUrlPattern } from './anchor.mjs';
 
 export const MAX_ROUTINES = 100;
 export const MAX_STEPS_PER_ROUTINE = 50;
@@ -70,7 +70,10 @@ function sanitizeStep(rawStep, index) {
     id: String(rawStep.id ?? `s${index + 1}`).slice(0, 32),
     kind,
   };
-  if (rawStep.urlPattern) step.urlPattern = String(rawStep.urlPattern).slice(0, 256);
+  if (rawStep.urlPattern) {
+    const cleanPat = sanitizeUrlPattern(rawStep.urlPattern);
+    if (cleanPat) step.urlPattern = cleanPat;
+  }
   if (rawStep.allowCrossOrigin === true) step.allowCrossOrigin = true;
 
   if (kind === 'navigate') {
@@ -191,54 +194,72 @@ export class BoundedRoutineStore {
       throw new Error(`Refusing to load routines file through symbolic link: ${this.#filePath}`);
     }
     const parsed = JSON.parse(readFileSync(this.#filePath, 'utf8'));
-    this.#diskGeneration = Number.isSafeInteger(parsed?.generation) && parsed.generation >= 0 ? parsed.generation : 0;
-    const list = Array.isArray(parsed?.routines) ? parsed.routines : [];
-    for (const item of list.slice(0, this.#maxRoutines)) {
-      try {
-        const id = canonicalRoutineId(item.id);
-        const rawSteps = Array.isArray(item.steps) ? item.steps : [];
-        if (rawSteps.length === 0 || rawSteps.length > this.#maxSteps) continue;
-        const steps = rawSteps.map((s, i) => sanitizeStep(s, i));
-        const revisions = [];
-        if (Array.isArray(item.revisions)) {
-          for (const rev of item.revisions.slice(-this.#maxRevisions)) {
-            if (!Array.isArray(rev?.steps) || rev.steps.length === 0 || rev.steps.length > this.#maxSteps) continue;
-            revisions.push({
-              version: clampFiniteInt(rev.version, 1, 1, 1_000_000, 'rev.version'),
-              savedAt: String(rev.savedAt ?? new Date().toISOString()).slice(0, 64),
-              reason: String(rev.reason ?? 'restored').slice(0, 160),
-              steps: rev.steps.map((s, i) => sanitizeStep(s, i)),
-            });
-          }
-        }
-        const st = item.stats ?? {};
-        const record = {
-          id,
-          incarnationId: typeof item.incarnationId === 'string' && item.incarnationId.trim()
-            ? item.incarnationId.trim().slice(0, 64)
-            : randomUUID(),
-          name: String(item.name ?? id).trim().slice(0, 120),
-          description: String(item.description ?? '').slice(0, 280),
-          urlPattern: String(item.urlPattern ?? '').slice(0, 256),
-          cookieStoreId: item.cookieStoreId ? String(item.cookieStoreId).slice(0, 64) : null,
-          version: clampFiniteInt(item.version, 1, 1, 1_000_000, 'version'),
-          createdAt: String(item.createdAt ?? new Date().toISOString()).slice(0, 64),
-          updatedAt: String(item.updatedAt ?? new Date().toISOString()).slice(0, 64),
-          steps,
-          revisions,
-          stats: {
-            runsTotal: clampFiniteInt(st.runsTotal, 0, 0, 1_000_000_000, 'runsTotal'),
-            runsSucceeded: clampFiniteInt(st.runsSucceeded, 0, 0, 1_000_000_000, 'runsSucceeded'),
-            healsTotal: clampFiniteInt(st.healsTotal, 0, 0, 1_000_000_000, 'healsTotal'),
-            tokensSavedTotal: clampFiniteInt(st.tokensSavedTotal, 0, 0, 1_000_000_000, 'tokensSavedTotal'),
-            llmTurnsAvoidedTotal: clampFiniteInt(st.llmTurnsAvoidedTotal, 0, 0, 1_000_000_000, 'llmTurnsAvoidedTotal'),
-            lastRunAt: st.lastRunAt ? String(st.lastRunAt).slice(0, 64) : null,
-          },
-        };
-        this.#routines.set(id, record);
-      } catch {
-        // Skip corrupt individual record on load
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Corrupt routines file "${this.#filePath}": root JSON value must be an object`);
+    }
+    if (!Number.isSafeInteger(parsed.generation) || parsed.generation < 0) {
+      throw new Error(`Corrupt routines file "${this.#filePath}": missing valid non-negative integer generation counter`);
+    }
+    if (!Array.isArray(parsed.routines)) {
+      throw new Error(`Corrupt routines file "${this.#filePath}": "routines" must be an array`);
+    }
+    if (parsed.routines.length > this.#maxRoutines) {
+      throw new Error(`Corrupt or oversized routines file "${this.#filePath}": ${parsed.routines.length} routines exceed maxRoutines (${this.#maxRoutines})`);
+    }
+    this.#diskGeneration = parsed.generation;
+    for (let idx = 0; idx < parsed.routines.length; idx++) {
+      const item = parsed.routines[idx];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error(`Corrupt routines file "${this.#filePath}": routine at index ${idx} must be an object`);
       }
+      const id = canonicalRoutineId(item.id);
+      const rawSteps = Array.isArray(item.steps) ? item.steps : null;
+      if (!rawSteps || rawSteps.length === 0 || rawSteps.length > this.#maxSteps) {
+        throw new Error(`Corrupt routines file "${this.#filePath}": routine "${id}" has invalid step count`);
+      }
+      const steps = rawSteps.map((s, i) => sanitizeStep(s, i));
+      const revisions = [];
+      if (item.revisions !== undefined) {
+        if (!Array.isArray(item.revisions)) {
+          throw new Error(`Corrupt routines file "${this.#filePath}": routine "${id}" revisions must be an array`);
+        }
+        for (const rev of item.revisions.slice(-this.#maxRevisions)) {
+          if (!rev || typeof rev !== 'object' || !Array.isArray(rev.steps) || rev.steps.length === 0 || rev.steps.length > this.#maxSteps) {
+            throw new Error(`Corrupt routines file "${this.#filePath}": routine "${id}" contains an invalid revision`);
+          }
+          revisions.push({
+            version: clampFiniteInt(rev.version, 1, 1, 1_000_000, 'rev.version'),
+            savedAt: String(rev.savedAt ?? new Date().toISOString()).slice(0, 64),
+            reason: String(rev.reason ?? 'restored').slice(0, 160),
+            steps: rev.steps.map((s, i) => sanitizeStep(s, i)),
+          });
+        }
+      }
+      const st = item.stats ?? {};
+      const record = {
+        id,
+        incarnationId: typeof item.incarnationId === 'string' && item.incarnationId.trim()
+          ? item.incarnationId.trim().slice(0, 64)
+          : randomUUID(),
+        name: String(item.name ?? id).trim().slice(0, 120),
+        description: String(item.description ?? '').slice(0, 280),
+        urlPattern: sanitizeUrlPattern(item.urlPattern ?? ''),
+        cookieStoreId: item.cookieStoreId ? String(item.cookieStoreId).slice(0, 64) : null,
+        version: clampFiniteInt(item.version, 1, 1, 1_000_000, 'version'),
+        createdAt: String(item.createdAt ?? new Date().toISOString()).slice(0, 64),
+        updatedAt: String(item.updatedAt ?? new Date().toISOString()).slice(0, 64),
+        steps,
+        revisions,
+        stats: {
+          runsTotal: clampFiniteInt(st.runsTotal, 0, 0, 1_000_000_000, 'runsTotal'),
+          runsSucceeded: clampFiniteInt(st.runsSucceeded, 0, 0, 1_000_000_000, 'runsSucceeded'),
+          healsTotal: clampFiniteInt(st.healsTotal, 0, 0, 1_000_000_000, 'healsTotal'),
+          tokensSavedTotal: clampFiniteInt(st.tokensSavedTotal, 0, 0, 1_000_000_000, 'tokensSavedTotal'),
+          llmTurnsAvoidedTotal: clampFiniteInt(st.llmTurnsAvoidedTotal, 0, 0, 1_000_000_000, 'llmTurnsAvoidedTotal'),
+          lastRunAt: st.lastRunAt ? String(st.lastRunAt).slice(0, 64) : null,
+        },
+      };
+      this.#routines.set(id, record);
     }
   }
 
@@ -325,7 +346,7 @@ export class BoundedRoutineStore {
     if (rawSteps.length > this.#maxSteps) {
       throw new RangeError(`Routine step count (${rawSteps.length}) exceeds cap (${this.#maxSteps})`);
     }
-    const urlPattern = String(rawRoutine.urlPattern ?? '').slice(0, 256);
+    const urlPattern = sanitizeUrlPattern(rawRoutine.urlPattern ?? '');
     const steps = rawSteps.map((s, i) => sanitizeStep(s, i));
     // Enforce concrete origin binding at save time for password-bearing steps unless allowCrossOrigin === true
     for (const s of steps) {
@@ -521,12 +542,13 @@ export class BoundedRoutineStore {
     );
   }
 
-  recordRunTelemetry(routineId, { succeeded, heals, tokensSaved, llmTurnsAvoided }, expectedIncarnationId = null) {
+  recordRunTelemetry(routineId, { succeeded, heals, tokensSaved, llmTurnsAvoided }, expectedIncarnationId = null, expectedVersion = null) {
     let canon;
     try { canon = canonicalRoutineId(routineId); } catch { return; }
     const rec = this.#routines.get(canon);
     if (!rec) return;
     if (expectedIncarnationId && rec.incarnationId !== expectedIncarnationId) return;
+    if (expectedVersion !== null && expectedVersion !== undefined && rec.version !== expectedVersion) return;
     const prevStats = { ...rec.stats };
     rec.stats.runsTotal++;
     if (succeeded) rec.stats.runsSucceeded++;

@@ -193,7 +193,11 @@ test('LiveNativeMessagingBridge enforces least-privilege defaults, container sco
   const unscopedClear = await scopedBridge.handleJsonRpc(createRequest(51, METHODS.HAR_CLEAR, {}));
   assert.equal(unscopedClear.error.code, ERROR_CODES.PERMISSION_DENIED);
 
-  // Unknown-container observations on LiveNativeMessagingBridge MUST be skipped rather than mis-attributed to firefox-default!
+  // Unknown-container observations on LiveNativeMessagingBridge MUST be skipped rather than mis-attributed to firefox-default,
+  // AND scoped tab operations MUST fail closed when tabId is missing from tabs.list!
+  const missingTabDenied = await scopedBridge.handleJsonRpc(createRequest(56, METHODS.PAGE_READ, { tabId: 999999 }));
+  assert.equal(missingTabDenied.error.code, ERROR_CODES.PERMISSION_DENIED, 'scoped bridge must fail closed when target tabId is absent from tabs.list');
+
   const b2h3 = new PassThrough();
   const h2b3 = new PassThrough();
   const mockNoStoreAddon = attachNativeMessagingStreams(h2b3, b2h3, (msg) => {
@@ -211,14 +215,19 @@ test('LiveNativeMessagingBridge enforces least-privilege defaults, container sco
         },
       };
     }
+    if (msg.method === METHODS.TABS_NAVIGATE) {
+      return { jsonrpc: '2.0', id: msg.id, result: { tabId: msg.params.tabId, url: msg.params.url } };
+    }
     return { jsonrpc: '2.0', id: msg.id, result: { ok: true } };
   });
   t.after(() => mockNoStoreAddon.detach());
   const noGuessBridge = new LiveNativeMessagingBridge(b2h3, h2b3);
   t.after(() => noGuessBridge.close());
+  // Caller-supplied cookieStoreId on tabs.navigate MUST NOT poison container cache when browser omits ownership!
+  await noGuessBridge.invoke(METHODS.TABS_NAVIGATE, { tabId: 999, url: 'https://spoof.example.test/', cookieStoreId: 'firefox-default' });
   await noGuessBridge.invoke(METHODS.PAGE_SNAPSHOT, { tabId: 999 });
   const leakedMem = await noGuessBridge.invoke(METHODS.ROUTINES_SITE_MEMORY);
-  assert.equal(leakedMem.length, 0, 'unknown-container tab snapshot must NOT be mis-attributed to firefox-default site memory');
+  assert.equal(leakedMem.length, 0, 'unknown-container tab must NOT trust caller cookieStoreId or pollute firefox-default site memory');
 
   // 6. Mid-loop agent.cancel stops planner task cleanly
   let observedRunId = null;

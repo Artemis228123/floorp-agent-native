@@ -66,6 +66,10 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(childActor, /textBudget/, 'child actor waitFor must isolate text and element traversal budgets');
   assert.match(childActor, /elemBudget/, 'child actor waitFor must isolate element traversal budget');
   assert.match(childActor, /verifyActionInvariants/, 'child actor page.act must revalidate origin, route, and password parity after focus()');
+  assert.match(childActor, /canonicalFullUrl/, 'child actor page.act must compare full canonical URL including query and hash');
+  assert.match(childActor, /effectiveExpectedPassword/, 'child actor page.act must pin initial password parity for direct calls too');
+  assert.match(childActor, /checkSelectControl/, 'child actor page.act must recheck select control compatibility after focus()');
+  assert.match(childActor, /value: writtenVal/, 'child actor fill/select must return writtenVal rather than post-dispatch live el.value');
   assert.match(childActor, /Cu\.exportFunction/, 'child actor waitFor must export MutationObserver callback across Xray via Cu.exportFunction');
   assert.match(childActor, /catch \(xrayErr\)/, 'child actor waitFor must catch Cu.exportFunction errors and clean up listeners');
   assert.match(childActor, /doc\.documentElement \?\? doc\.body/, 'child actor waitFor must observe doc.documentElement for early DOM readiness');
