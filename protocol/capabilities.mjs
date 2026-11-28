@@ -3,9 +3,12 @@
  * Separates safe daily browsing/reading/HAR observation from high-privilege mutations
  * (Services.prefs writes, AddonManager installs/toggles, cross-container cookie mutations)
  * to minimize prompt-injection blast radius when agents browse untrusted web pages.
+ *
+ * Also normalizes cookie destination stores (`cookieStoreId` vs `storeId` alias) BEFORE
+ * authorization so authorization and execution can never disagree on target containers.
  */
 
-import { METHODS } from './schema.mjs';
+import { ERROR_CODES, METHODS } from './schema.mjs';
 
 export const CAPABILITIES = Object.freeze({
   READ: 'read',
@@ -98,6 +101,78 @@ export function requiredCapabilityFor(method) {
   return METHOD_CAPABILITY[method] ?? null;
 }
 
+function resolveStoreAlias(obj) {
+  const hasC = obj?.cookieStoreId !== undefined && obj.cookieStoreId !== null && obj.cookieStoreId !== '';
+  const hasS = obj?.storeId !== undefined && obj.storeId !== null && obj.storeId !== '';
+  if (hasC && hasS && String(obj.cookieStoreId) !== String(obj.storeId)) {
+    const err = new TypeError(`Conflicting container identifiers: cookieStoreId="${obj.cookieStoreId}" vs storeId="${obj.storeId}"`);
+    err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+    throw err;
+  }
+  if (hasC) return String(obj.cookieStoreId);
+  if (hasS) return String(obj.storeId);
+  return undefined;
+}
+
+/**
+ * Canonicalize cookie method params so `storeId` alias is resolved once into `cookieStoreId`
+ * before authorization AND before execution (eliminating TOCTOU/alias confusion).
+ */
+export function normalizeCookieParams(method, params = {}) {
+  if (!params || typeof params !== 'object') return params;
+  if (
+    method !== METHODS.COOKIES_LIST
+    && method !== METHODS.COOKIES_EXPORT_JAR
+    && method !== METHODS.COOKIES_SET
+    && method !== METHODS.COOKIES_REMOVE
+    && method !== METHODS.COOKIES_IMPORT_JAR
+  ) {
+    return params;
+  }
+
+  const topStore = resolveStoreAlias(params);
+  const { storeId: _droppedAlias, ...rest } = params;
+
+  if (method === METHODS.COOKIES_LIST || method === METHODS.COOKIES_EXPORT_JAR) {
+    return topStore !== undefined ? { ...rest, cookieStoreId: topStore } : rest;
+  }
+
+  if (method === METHODS.COOKIES_SET || method === METHODS.COOKIES_REMOVE) {
+    return { ...rest, cookieStoreId: topStore ?? 'firefox-default' };
+  }
+
+  // COOKIES_IMPORT_JAR: normalize every item's effective destination container
+  const rawCookies = Array.isArray(params.cookies) ? params.cookies : [];
+  const normalizedCookies = rawCookies.map((item) => {
+    const itemStore = resolveStoreAlias(item);
+    const { storeId: _itemAlias, ...itemRest } = item ?? {};
+    const effective = topStore ?? itemStore ?? 'firefox-default';
+    return { ...itemRest, cookieStoreId: effective };
+  });
+  return {
+    ...rest,
+    ...(topStore !== undefined ? { cookieStoreId: topStore } : {}),
+    cookies: normalizedCookies,
+  };
+}
+
+/**
+ * Filesystem-aware canonical containment check for add-on install paths.
+ * Preserves exact case on case-sensitive Unix filesystems; only folds case on Win32/Darwin.
+ */
+export function isPathWithinRoots(canonicalFilePath, canonicalRoots, caseInsensitive = (process.platform === 'win32' || process.platform === 'darwin')) {
+  const norm = (p) => {
+    const slash = String(p).replace(/\\/g, '/').replace(/\/+$/, '');
+    return caseInsensitive ? slash.toLowerCase() : slash;
+  };
+  const target = norm(canonicalFilePath);
+  return canonicalRoots.some((root) => {
+    const base = norm(root);
+    if (!base) return false;
+    return target === base || target.startsWith(`${base}/`);
+  });
+}
+
 export function createCapabilityPolicy(granted = SAFE_DEFAULT_CAPABILITIES, options = {}) {
   const allowed = new Set();
   for (const cap of granted) {
@@ -122,7 +197,7 @@ export function createCapabilityPolicy(granted = SAFE_DEFAULT_CAPABILITIES, opti
   };
 
   return {
-    canInvoke(method, params = {}) {
+    canInvoke(method, rawParams = {}) {
       const cap = requiredCapabilityFor(method);
       if (!cap || !allowed.has(cap)) {
         return { allowed: false, reason: `Missing capability "${cap ?? 'unknown'}" for ${method}` };
@@ -133,31 +208,37 @@ export function createCapabilityPolicy(granted = SAFE_DEFAULT_CAPABILITIES, opti
       if (readOnlyPrefs && (method === METHODS.PREFS_SET || method === METHODS.PREFS_RESTORE)) {
         return { allowed: false, reason: 'Session policy enforces read-only preferences' };
       }
+
+      let params;
+      try {
+        params = normalizeCookieParams(method, rawParams);
+      } catch (err) {
+        return { allowed: false, code: ERROR_CODES.INVALID_PARAMS, reason: err instanceof Error ? err.message : String(err) };
+      }
+
       if (allowedContainerIds) {
         if (typeof params.cookieStoreId === 'string' && !allowedContainerIds.has(params.cookieStoreId)) {
           return { allowed: false, reason: `Container "${params.cookieStoreId}" is outside session scope` };
         }
-        // Validate every cookie destination inside cookies.importJar!
         if (method === METHODS.COOKIES_IMPORT_JAR && Array.isArray(params.cookies)) {
           for (const c of params.cookies) {
-            const dest = params.cookieStoreId ?? c?.cookieStoreId ?? 'firefox-default';
+            const dest = c?.cookieStoreId ?? 'firefox-default';
             if (!allowedContainerIds.has(dest)) {
               return { allowed: false, reason: `Cookie target container "${dest}" is outside session scope` };
             }
           }
         }
-        // Opening a tab without an explicit cookieStoreId defaults to firefox-default
         if ((method === METHODS.TABS_OPEN || method === METHODS.TABS_OPEN_BG_WINDOW) && !params.cookieStoreId && !allowedContainerIds.has('firefox-default')) {
           return { allowed: false, reason: 'Container "firefox-default" is outside session scope; specify an allowed cookieStoreId' };
         }
-        if ((method === METHODS.COOKIES_SET || method === METHODS.COOKIES_REMOVE) && !params.cookieStoreId && !allowedContainerIds.has('firefox-default')) {
-          return { allowed: false, reason: 'Container "firefox-default" is outside session scope; specify an allowed cookieStoreId' };
+        if ((method === METHODS.COOKIES_SET || method === METHODS.COOKIES_REMOVE) && !allowedContainerIds.has(params.cookieStoreId ?? 'firefox-default')) {
+          return { allowed: false, reason: `Container "${params.cookieStoreId ?? 'firefox-default'}" is outside session scope` };
         }
         if (method === METHODS.HAR_CLEAR && !params.cookieStoreId && params.tabId === undefined) {
           return { allowed: false, reason: 'Unscoped har.clear is disallowed inside a container-scoped session; specify cookieStoreId or tabId' };
         }
       }
-      return { allowed: true };
+      return { allowed: true, normalizedParams: params };
     },
     isContainerAllowed,
     getAllowedContainerIds() {

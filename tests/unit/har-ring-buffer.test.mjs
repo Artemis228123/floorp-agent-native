@@ -79,4 +79,34 @@ test('BoundedHarRingBuffer enforces caps, rejects NaN configs, truncates multi-b
   ring.clear({ cookieStoreId: 'firefox-container-1' });
   assert.equal(ring.exportHar({ cookieStoreId: 'firefox-container-1' }).log.entries.length, 0);
   assert.ok(ring.exportHar({ cookieStoreId: 'firefox-container-2' }).log.entries.length > 0, 'container-2 HAR must survive container-1 clear');
+
+  // After scoped clear retaining container-2 entries, subsequent inserts MUST still trigger byte-based eviction cleanly!
+  for (let j = 0; j < 40; j++) {
+    ring.record({
+      tabId: 5,
+      cookieStoreId: 'firefox-container-1',
+      method: 'GET',
+      url: `https://api.example.test/post-clear/${j}`,
+      status: 200,
+      responseBody: 'Z'.repeat(500),
+    });
+  }
+  const postClearStats = ring.stats();
+  assert.equal(Number.isFinite(postClearStats.currentBytes), true);
+  assert.ok(postClearStats.currentBytes <= 24 * 1024, 'byte ceiling must stay active after scoped clear');
+
+  // Single oversized entry (200 KiB body) exported with tiny maxBytes (4096) MUST fit strictly under budget & advance cursor!
+  const bigRing = new BoundedHarRingBuffer({ maxEntries: 10, maxTotalBytes: 1024 * 1024, maxBodyBytesPerEntry: 256 * 1024 });
+  bigRing.record({ tabId: 1, cookieStoreId: 'firefox-default', method: 'GET', url: 'https://cdn.example.test/big.json', status: 200, responseBody: 'B'.repeat(200_000) });
+  bigRing.record({ tabId: 1, cookieStoreId: 'firefox-default', method: 'GET', url: 'https://cdn.example.test/small.json', status: 200, responseBody: '{"ok":true}' });
+  const p1 = bigRing.exportHar({ cursor: 0, maxBytes: 4096 });
+  assert.equal(p1.log.entries.length, 1);
+  assert.ok(Buffer.byteLength(JSON.stringify(p1), 'utf8') <= 4096, 'oversized first entry must be bounded strictly inside maxBytes');
+  assert.equal(p1.log.entries[0].response.content._truncatedForTransport, true);
+  assert.equal(p1.pagination.hasMore, true);
+  assert.equal(p1.pagination.nextCursor, 1);
+  const p2 = bigRing.exportHar({ cursor: p1.pagination.nextCursor, maxBytes: 4096 });
+  assert.equal(p2.log.entries.length, 1);
+  assert.equal(p2.log.entries[0].request.url, 'https://cdn.example.test/small.json');
+  assert.equal(p2.pagination.hasMore, false);
 });

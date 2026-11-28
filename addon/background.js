@@ -129,6 +129,10 @@ function buildCookieUrl(params) {
 
 function computeLiveDiff(prev, next) {
   const urlChanged = Boolean(prev?.url && next?.url && prev.url.split('#')[0] !== next.url.split('#')[0]);
+  const prevGate = Boolean(prev?.humanGate?.detected);
+  const nextGate = Boolean(next?.humanGate?.detected);
+  const humanGateChanged = prev ? prevGate !== nextGate : nextGate;
+
   if (!prev || urlChanged) {
     return {
       mode: 'diff',
@@ -136,37 +140,67 @@ function computeLiveDiff(prev, next) {
       resetReason: urlChanged ? 'url_changed' : 'initial_snapshot',
       fromVersion: prev?.snapshotVersion ?? null,
       toVersion: next.snapshotVersion,
-      humanGateChanged: Boolean(next.humanGate?.detected),
+      humanGateChanged,
       humanGate: next.humanGate ?? { detected: false, reason: null },
       added: next.nodes,
       changed: [],
       removed: [],
+      reindexed: [],
       text: next.text,
     };
   }
-  const fp = (n) => JSON.stringify([n.role, n.label, n.redacted ? '[redacted]' : (n.value ?? ''), n.href ?? '', n.disabled, n.hidden, n.checked, n.obscuredBy ?? '']);
-  const prevMap = new Map(prev.nodes.map(n => [n.ref, n]));
-  const nextMap = new Map(next.nodes.map(n => [n.ref, n]));
+
+  const stableKey = (n) => `${n.role}|${n.label}|${n.name ?? ''}|${n.href ?? ''}`;
+  const fp = (n) => JSON.stringify([n.role, n.label, n.redacted ? '[redacted]' : (n.value ?? ''), n.href ?? '', Boolean(n.disabled), Boolean(n.hidden), Boolean(n.checked), n.obscuredBy ?? '']);
+
+  const prevQueues = new Map();
+  for (const n of prev.nodes) {
+    const k = stableKey(n);
+    const q = prevQueues.get(k);
+    if (q) q.push(n);
+    else prevQueues.set(k, [n]);
+  }
+
   const added = [];
   const changed = [];
-  const removed = [];
-  for (const [ref, n] of nextMap) {
-    const old = prevMap.get(ref);
-    if (!old) added.push(n);
-    else if (fp(old) !== fp(n)) changed.push({ before: old, after: n });
+  const reindexed = [];
+  const unmatchedNext = [];
+
+  for (const nextNode of next.nodes) {
+    const q = prevQueues.get(stableKey(nextNode));
+    if (q && q.length > 0) {
+      const prevNode = q.shift();
+      if (fp(prevNode) !== fp(nextNode)) {
+        changed.push({ before: prevNode, after: nextNode });
+      } else if (prevNode.ref !== nextNode.ref) {
+        reindexed.push({ from: prevNode.ref, to: nextNode.ref, label: nextNode.label });
+      }
+    } else {
+      unmatchedNext.push(nextNode);
+    }
   }
-  for (const [ref, old] of prevMap) {
-    if (!nextMap.has(ref)) removed.push(old);
+
+  const leftoverPrevByRef = new Map();
+  for (const q of prevQueues.values()) {
+    for (const prevNode of q) leftoverPrevByRef.set(prevNode.ref, prevNode);
   }
-  const prevGate = Boolean(prev.humanGate?.detected);
-  const nextGate = Boolean(next.humanGate?.detected);
-  const humanGateChanged = prevGate !== nextGate;
+  for (const nextNode of unmatchedNext) {
+    const sameRefPrev = leftoverPrevByRef.get(nextNode.ref);
+    if (sameRefPrev && sameRefPrev.role === nextNode.role) {
+      leftoverPrevByRef.delete(nextNode.ref);
+      changed.push({ before: sameRefPrev, after: nextNode });
+    } else {
+      added.push(nextNode);
+    }
+  }
+  const removed = [...leftoverPrevByRef.values()];
 
   const lines = [`diff v${prev.snapshotVersion} -> v${next.snapshotVersion} (${next.url || 'local'})`];
   if (humanGateChanged) lines.push(nextGate ? '+ ! human_gate_detected: handoff required' : '- ! human_gate_cleared');
   for (const n of added) lines.push(`+ ${n.ref} ${n.role} "${n.label}"`);
   for (const c of changed) lines.push(`~ ${c.after.ref} ${c.after.role} "${c.after.label}"`);
   for (const n of removed) lines.push(`- ${n.ref} ${n.role} "${n.label}"`);
+  if (reindexed.length > 0) lines.push(`# reindexed: ${reindexed.map(r => `${r.from}->${r.to}`).join(', ')}`);
   if (lines.length === 1) lines.push('= no interactive changes');
   return {
     mode: 'diff',
@@ -179,6 +213,7 @@ function computeLiveDiff(prev, next) {
     added,
     changed,
     removed,
+    reindexed,
     text: lines.join('\n'),
   };
 }
@@ -193,9 +228,10 @@ function tryFinalizeRequest(rec) {
   }
   harState.inflight.delete(rec.requestId);
 
+  const capturedBytes = rec.bodyBytes;
   let bodyText = '';
   if (rec.bodyChunks.length > 0) {
-    const merged = new Uint8Array(rec.bodyBytes);
+    const merged = new Uint8Array(capturedBytes);
     let offset = 0;
     for (const part of rec.bodyChunks) {
       merged.set(part, offset);
@@ -204,6 +240,14 @@ function tryFinalizeRequest(rec) {
     bodyText = new TextDecoder('utf-8', { fatal: false }).decode(merged);
   }
   releaseInflightCapture(rec);
+
+  // Report trustworthy total size when complete or Content-Length is known;
+  // otherwise use HAR 1.2 `-1` unknown size + explicit `_capturedBytes` & `_sizeUnknown`.
+  const exactSizeKnown = rec.filterAttached && !rec.bodyTruncated;
+  const knownTotalSize = exactSizeKnown
+    ? capturedBytes
+    : (rec.contentLengthHeader !== null ? rec.contentLengthHeader : -1);
+  const sizeUnknown = knownTotalSize === -1;
 
   pushHarEntry({
     startedDateTime: rec.startedDateTime,
@@ -218,7 +262,7 @@ function tryFinalizeRequest(rec) {
       headers: rec.requestHeaders,
       queryString: [],
       headersSize: -1,
-      bodySize: 0,
+      bodySize: -1,
     },
     response: {
       status: rec.statusCode ?? 0,
@@ -227,14 +271,16 @@ function tryFinalizeRequest(rec) {
       cookies: [],
       headers: rec.responseHeaders ?? [],
       content: {
-        size: rec.bodyOriginalBytes,
+        size: knownTotalSize,
         mimeType: rec.mimeType ?? '',
         ...(bodyText ? { text: bodyText } : {}),
         ...(rec.bodyTruncated ? { _truncated: true } : {}),
+        ...(capturedBytes > 0 ? { _capturedBytes: capturedBytes } : {}),
+        ...(sizeUnknown ? { _sizeUnknown: true } : {}),
       },
       redirectURL: rec.redirectURL,
       headersSize: -1,
-      bodySize: rec.bodyOriginalBytes,
+      bodySize: knownTotalSize,
     },
     cache: {},
     timings: { send: 0, wait: Math.max(0, (rec.endMs ?? Date.now()) - rec.startMs), receive: 0 },
@@ -277,6 +323,8 @@ browser.webRequest.onBeforeRequest.addListener(
       bodyBytes: 0,
       bodyOriginalBytes: 0,
       bodyTruncated: false,
+      filterAttached: false,
+      contentLengthHeader: null,
       filter: null,
       httpDone: false,
       filterDone: true,
@@ -316,6 +364,11 @@ browser.webRequest.onHeadersReceived.addListener(
     if (details.statusCode >= 300 && details.statusCode < 400) return;
     const headers = details.responseHeaders ?? [];
     const ct = headers.find(h => h.name.toLowerCase() === 'content-type')?.value ?? '';
+    const clRaw = headers.find(h => h.name.toLowerCase() === 'content-length')?.value;
+    if (clRaw !== undefined) {
+      const parsedCl = Number(clRaw);
+      if (Number.isFinite(parsedCl) && parsedCl >= 0) rec.contentLengthHeader = Math.trunc(parsedCl);
+    }
     rec.mimeType = ct;
     if (!harState.captureBodies || !TEXTUAL_MIME_RE.test(ct)) return;
     if (harState.inflightCaptureBytes >= GLOBAL_INFLIGHT_CAPTURE_CAP) return;
@@ -324,6 +377,7 @@ browser.webRequest.onHeadersReceived.addListener(
     try {
       const filter = browser.webRequest.filterResponseData(details.requestId);
       rec.filter = filter;
+      rec.filterAttached = true;
       rec.filterDone = false;
       filter.ondata = (event) => {
         const chunk = new Uint8Array(event.data);
@@ -535,10 +589,20 @@ async function handleRpc(req) {
       case 'tabs.handoffHuman':
         result = await browser.agentNative.surfaceTabForHuman(params.tabId, params.reason);
         break;
-      case 'page.read':
+      case 'page.read': {
+        if (params.passive) {
+          const tab = await browser.tabs.get(params.tabId).catch(() => null);
+          if (!tab || tab.discarded) {
+            result = { mode: 'read', tabId: params.tabId, unavailable: true, discarded: Boolean(tab?.discarded), markdown: '(Tab is discarded/hibernated)', savings: null };
+            break;
+          }
+          result = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Read', params);
+          break;
+        }
         tabLastActivity.set(params.tabId, Date.now());
         result = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Read', params);
         break;
+      }
       case 'page.snapshot': {
         tabLastActivity.set(params.tabId, Date.now());
         const snap = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Snapshot', params);
@@ -547,14 +611,17 @@ async function handleRpc(req) {
         break;
       }
       case 'page.peekSnapshot': {
+        // Strictly passive: never triggers AgentNative:Snapshot, never resets actor refs, never mutates activity!
         const cached = tabSnapshots.get(params.tabId);
-        if (cached) {
-          result = cached;
-        } else {
-          const snap = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Snapshot', params);
-          tabSnapshots.set(params.tabId, snap);
-          result = snap;
-        }
+        result = cached ?? {
+          mode: 'act',
+          tabId: params.tabId,
+          cached: false,
+          unavailable: true,
+          nodes: [],
+          text: '(No cached snapshot yet — run page.snapshot to capture live @eN refs)',
+          savings: null,
+        };
         break;
       }
       case 'page.diff': {
@@ -600,7 +667,7 @@ async function handleRpc(req) {
         });
         break;
       case 'cookies.set': {
-        // Explicit whitelist matching Firefox browser.cookies.set schema (storeId, required url)
+        // Explicit whitelist matching Firefox browser.cookies.set schema (uses normalized cookieStoreId)
         const details = {
           url: buildCookieUrl(params),
           name: String(params.name ?? ''),
@@ -609,24 +676,26 @@ async function handleRpc(req) {
           ...(params.path ? { path: String(params.path) } : {}),
           ...(params.secure !== undefined ? { secure: Boolean(params.secure) } : {}),
           ...(params.httpOnly !== undefined ? { httpOnly: Boolean(params.httpOnly) } : {}),
-          ...(params.cookieStoreId || params.storeId ? { storeId: String(params.cookieStoreId ?? params.storeId) } : {}),
+          storeId: String(params.cookieStoreId ?? 'firefox-default'),
         };
         result = await browser.cookies.set(details);
         break;
       }
       case 'cookies.importJar': {
+        const rawList = Array.isArray(params.cookies) ? params.cookies : [];
+        // Pre-validate and normalize every cookie BEFORE mutating the first cookie
+        const prepared = rawList.map((c) => ({
+          url: buildCookieUrl(c),
+          name: String(c.name ?? ''),
+          value: String(c.value ?? ''),
+          ...(c.domain ? { domain: String(c.domain) } : {}),
+          path: String(c.path ?? '/'),
+          secure: Boolean(c.secure ?? true),
+          httpOnly: Boolean(c.httpOnly ?? false),
+          storeId: String(params.cookieStoreId ?? c.cookieStoreId ?? 'firefox-default'),
+        }));
         const imported = [];
-        for (const c of params.cookies ?? []) {
-          const details = {
-            url: buildCookieUrl(c),
-            name: String(c.name ?? ''),
-            value: String(c.value ?? ''),
-            ...(c.domain ? { domain: String(c.domain) } : {}),
-            path: String(c.path ?? '/'),
-            secure: Boolean(c.secure ?? true),
-            httpOnly: Boolean(c.httpOnly ?? false),
-            storeId: String(params.cookieStoreId ?? c.cookieStoreId ?? c.storeId ?? 'firefox-default'),
-          };
+        for (const details of prepared) {
           const set = await browser.cookies.set(details);
           if (set) imported.push(set);
         }
@@ -637,7 +706,7 @@ async function handleRpc(req) {
         result = await browser.cookies.remove({
           url: buildCookieUrl(params),
           name: String(params.name ?? ''),
-          ...(params.cookieStoreId || params.storeId ? { storeId: String(params.cookieStoreId ?? params.storeId) } : {}),
+          storeId: String(params.cookieStoreId ?? 'firefox-default'),
         });
         break;
       }
@@ -732,20 +801,45 @@ async function handleRpc(req) {
           if (params.cookieStoreId !== undefined && item.cookieStoreId !== params.cookieStoreId) continue;
           matched.push(item);
         }
+        const encoder = new TextEncoder();
         const pageEntries = [];
-        let pageBytes = 256;
+        let pageBytes = 384; // HAR envelope + pagination metadata overhead
         let idx = cursor;
         for (; idx < matched.length; idx++) {
           const item = matched[idx];
-          const out = !scrub
+          let out = !scrub
             ? item.entry
             : {
                 ...item.entry,
                 request: { ...item.entry.request, cookies: [], headers: scrubHeaders(item.entry.request.headers) },
                 response: { ...item.entry.response, cookies: [], headers: scrubHeaders(item.entry.response.headers) },
               };
-          const bytes = new TextEncoder().encode(JSON.stringify(out)).length + 2;
+          let bytes = encoder.encode(JSON.stringify(out)).length + 2;
           if (pageEntries.length > 0 && pageBytes + bytes > maxBytes) break;
+          // Budget the first entry too so an oversized captured body never stalls pagination!
+          if (pageEntries.length === 0 && pageBytes + bytes > maxBytes) {
+            const stripped = {
+              ...out,
+              response: {
+                ...out.response,
+                content: {
+                  size: out.response.content.size,
+                  mimeType: out.response.content.mimeType,
+                  _truncatedForTransport: true,
+                },
+              },
+            };
+            const baseBytes = encoder.encode(JSON.stringify(stripped)).length + 64;
+            const room = Math.max(0, maxBytes - pageBytes - baseBytes);
+            if (room > 64 && out.response.content?.text) {
+              const rawBytes = encoder.encode(out.response.content.text).slice(0, room);
+              stripped.response.content.text = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
+            } else {
+              stripped.response.content._omittedForTransport = true;
+            }
+            out = stripped;
+            bytes = encoder.encode(JSON.stringify(out)).length + 2;
+          }
           pageEntries.push(out);
           pageBytes += bytes;
         }
@@ -777,7 +871,7 @@ async function handleRpc(req) {
               removed++;
             } else {
               kept.push(item);
-              newBytes += item.byteSize;
+              newBytes += item.bytes;
             }
           }
           harState.entries = kept;

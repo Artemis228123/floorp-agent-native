@@ -194,20 +194,64 @@ export class BoundedHarRingBuffer {
     }
 
     const pageEntries = [];
-    let pageBytes = 256; // HAR envelope overhead
+    const envelopeOverhead = 384; // HAR envelope + pagination metadata overhead
+    let pageBytes = envelopeOverhead;
     let idx = cursor;
     for (; idx < matching.length; idx++) {
       const item = matching[idx];
-      const outEntry = !scrubSecrets
+      let outEntry = !scrubSecrets
         ? item.entry
         : {
             ...item.entry,
             request: { ...item.entry.request, cookies: [], headers: scrubHeadersForAudit(item.entry.request.headers) },
             response: { ...item.entry.response, cookies: [], headers: scrubHeadersForAudit(item.entry.response.headers) },
           };
-      const entryBytes = byteLengthOf(outEntry) + 2;
+      let entryBytes = byteLengthOf(outEntry) + 2;
       if (pageEntries.length > 0 && pageBytes + entryBytes > maxBytes) {
         break;
+      }
+      // Guarantee even a single oversized entry fits strictly inside maxBytes and advances cursor cleanly
+      if (pageEntries.length === 0 && pageBytes + entryBytes > maxBytes) {
+        const stripped = {
+          ...outEntry,
+          request: {
+            ...outEntry.request,
+            ...(outEntry.request.postData ? { postData: { mimeType: outEntry.request.postData.mimeType, text: '', _truncatedForTransport: true } } : {}),
+          },
+          response: {
+            ...outEntry.response,
+            content: {
+              size: outEntry.response.content.size,
+              mimeType: outEntry.response.content.mimeType,
+              _truncatedForTransport: true,
+            },
+          },
+        };
+        const baseBytes = byteLengthOf(stripped) + 64;
+        const bodyBudget = Math.max(0, maxBytes - pageBytes - baseBytes);
+        if (bodyBudget > 64 && outEntry.response.content?.text) {
+          const fit = truncateUtf8Safe(outEntry.response.content.text, bodyBudget);
+          stripped.response.content.text = fit.text;
+        } else {
+          stripped.response.content._omittedForTransport = true;
+        }
+        outEntry = stripped;
+        entryBytes = byteLengthOf(outEntry) + 2;
+        if (pageBytes + entryBytes > maxBytes) {
+          // Extreme small maxBytes: trim headers too so transport cap is never violated
+          outEntry = {
+            startedDateTime: outEntry.startedDateTime,
+            time: outEntry.time,
+            _tabId: outEntry._tabId,
+            _cookieStoreId: outEntry._cookieStoreId,
+            _truncatedForTransport: true,
+            request: { method: outEntry.request.method, url: outEntry.request.url.slice(0, 256), headers: [], cookies: [] },
+            response: { status: outEntry.response.status, headers: [], cookies: [], content: { size: outEntry.response.content.size, mimeType: outEntry.response.content.mimeType, _omittedForTransport: true } },
+            cache: {},
+            timings: outEntry.timings,
+          };
+          entryBytes = byteLengthOf(outEntry) + 2;
+        }
       }
       pageEntries.push(outEntry);
       pageBytes += entryBytes;

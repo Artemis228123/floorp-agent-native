@@ -34,22 +34,25 @@ Then copy `staged-floorp-host/user.js` into a duplicated profile directory, regi
 
 ### MCP Client Configuration & CLI RPC Examples
 
-Add to Claude Desktop, Cursor, or any stdio MCP client (omit `--connect` to test against the offline simulator, or pass `--connect` for the live browser pipe):
+Add to Claude Desktop, Cursor, or any stdio MCP client (omit `--connect` to test against the offline simulator; on macOS/Linux pass `~/.local/state/floorp-agent-native/live.sock` or `$XDG_RUNTIME_DIR/floorp-agent-native/live.sock` instead of the Windows Named Pipe):
 
 ```json
 {
   "mcpServers": {
     "gecko-agent-native": {
       "command": "node",
-      "args": ["C:/Autonomous AI Studio/projects/floorp-agent-native/bin/cli.mjs", "mcp", "--connect", "\\\\.\\pipe\\floorp-agent-native-live"]
+      "args": ["/path/to/floorp-agent-native/bin/cli.mjs", "mcp", "--connect", "\\\\.\\pipe\\floorp-agent-native-live", "--token", "your-session-token"]
     }
   }
 }
 ```
 
-Direct CLI JSON-RPC examples (auto-discovers the default `live` pipe when `--connect` is omitted):
+Direct CLI JSON-RPC examples (auto-discovers the default `live` pipe when `--connect` is omitted; pass `--allow-privileged --token "$FLOORP_AGENT_TOKEN"` when starting `daemon` or `native-host` if you intentionally want `prefs.set`, `addons.install`, or `cookies.*`):
 
 ```sh
+# Optional: start an authenticated daemon with privileged prefs/cookies/add-ons enabled:
+node bin/cli.mjs daemon --session live --allow-privileged --token "$FLOORP_AGENT_TOKEN"
+
 node bin/cli.mjs rpc tabs.open '{"url":"https://example.org","cookieStoreId":"firefox-container-1"}'
 node bin/cli.mjs rpc page.snapshot '{"tabId":1}'
 node bin/cli.mjs rpc page.act '{"tabId":1,"ref":"@e1","action":"click"}'
@@ -114,7 +117,7 @@ Peak Node RSS stayed ~116–124 MiB across the 3 permission-scoped runs, and a s
 ## Security & Trade-offs
 
 - **Least-privilege by default:** `native-host`, `daemon`, and `mcp` default to read/act/tabs/containers/HAR + read-only prefs/add-ons. Enabling `prefs.set`, `addons.install`, or `cookies.*` requires explicit `--allow-privileged`, and `addons.install` additionally denies all paths unless the operator sets `extensions.agentNative.allowedAddonDirs` (blocking UNC/SMB paths, traversal, and symlinks).
-- **Hardened local surfaces:** The HTTP workbench enforces loopback `Host` validation, `Origin` verification, CSP `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, and a per-boot `X-Agent-Token` on every `/api/*` endpoint (`GET` and `POST`). On Unix, IPC sockets live in a `0o700` user-private runtime directory with `0o600` permissions, live-socket hijack refusal, and optional `--token` authentication.
+- **Hardened local surfaces:** The HTTP workbench enforces loopback `Host` validation, `Origin` verification, CSP `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, and a per-boot `X-Agent-Token` on every `/api/*` endpoint (`GET` and `POST`). On Unix, IPC sockets require an owner-private `0o700` directory with `0o600` socket permissions, serialized bind locking, and ambiguous-probe refusal. On Windows, because POSIX `0o700`/`0o600` file modes do not apply to Named Pipes, pass `--token` (or set `FLOORP_AGENT_TOKEN`) when binding a Windows Named Pipe.
 - **No anti-bot or CAPTCHA bypass:** When a page presents a login or human verification gate, `humanGate.detected` triggers `tabs.handoffHuman` to surface that tab to a visible window for manual completion.
 - **Why privileged Experiment APIs instead of WebDriver BiDi:** Standard W3C WebDriver BiDi avoids signature setup and works across browsers, but does not expose Firefox Multi-Account Containers (`contextualIdentities`), arbitrary `Services.prefs` snapshot/restore, `AddonManager` lifecycle, or an embedded in-browser sidebar runner.
 - **HAR body capture caveats:** `webRequest.filterResponseData` captures textual HTTP response bodies up to `maxBodyBytesPerEntry` and disconnects immediately upon hitting the byte cap (skipping binary/3xx responses); it does not capture service-worker internals or socket-level DNS/TLS sub-timings available in DevTools.

@@ -153,6 +153,18 @@ test('End-to-end IPC daemon (with authToken), Native Messaging bridge, MCP 2.0 c
   const tabsAfter = (await rpc(302, METHODS.TABS_LIST)).result;
   assert.equal(tabsAfter.find(x => x.tabId === 1).snapshotEpoch, epochBefore, 'GET /api/state must be non-mutating and preserve active ref epochs');
 
+  // Passive GET /api/state must NOT wake discarded tabs or mutate cold-cache tabs!
+  await rpc(303, METHODS.MEMORY_GC_TABS, { idleMs: 0 });
+  const tabsDiscardedBefore = (await rpc(304, METHODS.TABS_LIST)).result;
+  assert.equal(tabsDiscardedBefore.find(x => x.tabId === 1).discarded, true);
+  const discardedStateRes = await fetch(`${wb.url}/api/state`, { headers: { 'X-Agent-Token': wb.sessionToken } });
+  assert.equal(discardedStateRes.status, 200);
+  const discardedState = await discardedStateRes.json();
+  assert.equal(discardedState.readView.unavailable, true);
+  assert.equal(discardedState.actView.unavailable, true);
+  const tabsDiscardedAfter = (await rpc(305, METHODS.TABS_LIST)).result;
+  assert.equal(tabsDiscardedAfter.find(x => x.tabId === 1).discarded, true, 'GET /api/state must not wake discarded tabs');
+
   // HTTP 413 when POST /api/rpc exceeds 1 MiB
   const hugeBody = 'a'.repeat(1_100_000);
   const tooLarge = await rawHttp(wb.port, {

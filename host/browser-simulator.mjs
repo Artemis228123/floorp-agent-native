@@ -4,8 +4,15 @@
  * monotonic preference snapshot IDs, non-mutating peek/list endpoints, and UNC/allowlist path validation.
  */
 
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import path from 'node:path';
 import { BoundedHarRingBuffer } from '../har-buffer/ring-buffer.mjs';
-import { ALL_CAPABILITIES, createCapabilityPolicy } from '../protocol/capabilities.mjs';
+import {
+  ALL_CAPABILITIES,
+  createCapabilityPolicy,
+  isPathWithinRoots,
+  normalizeCookieParams,
+} from '../protocol/capabilities.mjs';
 import {
   clampFiniteInt,
   createErrorResponse,
@@ -67,12 +74,22 @@ function validateAddonPath(filePath, temporary, allowedAddonDirs = []) {
     throw new Error('Permanent add-on installation requires a .xpi package path');
   }
   if (allowedAddonDirs.length > 0) {
-    const canon = normalized.toLowerCase();
-    const ok = allowedAddonDirs.some((root) => {
-      const base = String(root).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-      return canon === base || canon.startsWith(`${base}/`);
+    let canonicalTarget = path.resolve(filePath);
+    if (existsSync(canonicalTarget)) {
+      if (lstatSync(canonicalTarget).isSymbolicLink()) {
+        throw new Error('Add-on filePath must not be a symbolic link');
+      }
+      canonicalTarget = realpathSync(canonicalTarget);
+    }
+    const canonicalRoots = allowedAddonDirs.map((root) => {
+      const r = path.resolve(String(root));
+      try {
+        return existsSync(r) ? realpathSync(r) : r;
+      } catch {
+        return r;
+      }
     });
-    if (!ok) {
+    if (!isPathWithinRoots(canonicalTarget, canonicalRoots)) {
       throw new Error('Add-on filePath is outside operator-configured allowedAddonDirs');
     }
   }
@@ -251,10 +268,10 @@ export class FloorpNativeRuntime {
     }
     const perm = this.#policy.canInvoke(check.method, check.params);
     if (!perm.allowed) {
-      return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, perm.reason);
+      return createErrorResponse(check.id, perm.code ?? ERROR_CODES.PERMISSION_DENIED, perm.reason);
     }
     try {
-      const result = await this.invoke(check.method, check.params);
+      const result = await this.invoke(check.method, perm.normalizedParams ?? check.params);
       return createResponse(check.id, result);
     } catch (err) {
       const code = typeof err?.rpcCode === 'number' ? err.rpcCode : ERROR_CODES.INTERNAL_ERROR;
@@ -422,6 +439,15 @@ export class FloorpNativeRuntime {
 
       case METHODS.PAGE_READ: {
         const tab = this.#getTab(params.tabId);
+        if (params.passive) {
+          if (tab.discarded) {
+            return { mode: 'read', tabId: tab.tabId, unavailable: true, discarded: true, markdown: '(Tab is discarded/hibernated)', savings: null };
+          }
+          const html = params.htmlOverride !== undefined ? String(params.htmlOverride) : tab.html;
+          const ariaCheck = buildAriaSnapshot(html, { url: tab.url, maxNodes: 10 });
+          const result = extractReadableMarkdown(html, { url: tab.url, maxChars: params.maxChars, keepChrome: params.keepChrome });
+          return { tabId: tab.tabId, humanGate: ariaCheck.humanGate, ...result };
+        }
         tab.discarded = false;
         tab.lastActivityMs = Date.now();
         const html = params.htmlOverride !== undefined ? String(params.htmlOverride) : tab.html;
@@ -454,18 +480,24 @@ export class FloorpNativeRuntime {
       }
 
       case METHODS.PAGE_PEEK_SNAPSHOT: {
-        // Non-mutating read for workbench/diagnostics: NEVER resets active @eN ref epoch!
+        // Strictly passive read for workbench/diagnostics: NEVER wakes discarded tabs,
+        // NEVER updates activity, and NEVER resets active @eN ref epochs!
         const tab = this.#getTab(params.tabId);
+        if (tab.discarded) {
+          return { mode: 'act', tabId: tab.tabId, unavailable: true, discarded: true, nodes: [], text: '(Tab is discarded/hibernated)', savings: null };
+        }
         if (tab.lastSnapshot) {
           return { tabId: tab.tabId, ...tab.lastSnapshot };
         }
-        const snap = buildAriaSnapshot(tab.html, {
-          url: tab.url,
-          maxNodes: params.maxNodes,
-          includeHidden: params.includeHidden,
-          snapshotVersion: tab.refs.epoch,
-        });
-        return { tabId: tab.tabId, ...snap };
+        return {
+          mode: 'act',
+          tabId: tab.tabId,
+          cached: false,
+          unavailable: true,
+          nodes: [],
+          text: '(No cached snapshot yet — run page.snapshot to capture live @eN refs)',
+          savings: null,
+        };
       }
 
       case METHODS.PAGE_DIFF: {
@@ -540,6 +572,11 @@ export class FloorpNativeRuntime {
           return { ok: true, tabId: tab.tabId, ref: node.ref, action, value: node.value };
         }
         if (action === 'select') {
+          if (node.redacted || node.inputType === 'password' || (node.tag !== 'select' && node.role !== 'combobox' && node.role !== 'listbox')) {
+            const err = new Error(`Action "select" requires a <select>/combobox control, not <${node.tag}>`);
+            err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+            throw err;
+          }
           node.value = String(params.value ?? '');
           return { ok: true, tabId: tab.tabId, ref: node.ref, action, value: node.value };
         }
@@ -593,8 +630,9 @@ export class FloorpNativeRuntime {
 
       case METHODS.COOKIES_LIST:
       case METHODS.COOKIES_EXPORT_JAR: {
-        const domain = params.domain ? String(params.domain).toLowerCase() : null;
-        const storeId = params.cookieStoreId ? String(params.cookieStoreId) : null;
+        const norm = normalizeCookieParams(method, params);
+        const domain = norm.domain ? String(norm.domain).toLowerCase() : null;
+        const storeId = norm.cookieStoreId ? String(norm.cookieStoreId) : null;
         return [...this.#cookies.values()].filter(c =>
           this.#policy.isContainerAllowed(c.cookieStoreId)
           && (storeId === null || c.cookieStoreId === storeId)
@@ -603,21 +641,22 @@ export class FloorpNativeRuntime {
       }
 
       case METHODS.COOKIES_SET: {
-        const storeId = String(params.cookieStoreId ?? params.storeId ?? 'firefox-default');
+        const norm = normalizeCookieParams(method, params);
+        const storeId = String(norm.cookieStoreId ?? 'firefox-default');
         if (!this.#policy.isContainerAllowed(storeId)) {
           const err = new Error(`Container "${storeId}" is outside session scope`);
           err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
           throw err;
         }
         if (!this.#containers.has(storeId)) throw new Error(`Unknown container: ${storeId}`);
-        const { domain, pathName } = parseDomainAndPath(params);
+        const { domain, pathName } = parseDomainAndPath(norm);
         const cookie = {
-          name: String(params.name ?? ''),
-          value: String(params.value ?? ''),
+          name: String(norm.name ?? ''),
+          value: String(norm.value ?? ''),
           domain,
           path: pathName,
-          httpOnly: Boolean(params.httpOnly ?? false),
-          secure: Boolean(params.secure ?? true),
+          httpOnly: Boolean(norm.httpOnly ?? false),
+          secure: Boolean(norm.secure ?? true),
           cookieStoreId: storeId,
         };
         if (!cookie.name || !cookie.domain) throw new Error('Cookie name and domain (or url) are required');
@@ -626,10 +665,12 @@ export class FloorpNativeRuntime {
       }
 
       case METHODS.COOKIES_IMPORT_JAR: {
-        const items = Array.isArray(params.cookies) ? params.cookies : [];
-        let importedCount = 0;
+        const norm = normalizeCookieParams(method, params);
+        const items = Array.isArray(norm.cookies) ? norm.cookies : [];
+        // Pre-validate EVERY effective destination container BEFORE mutating the first cookie
+        const prepared = [];
         for (const c of items) {
-          const storeId = String(params.cookieStoreId ?? c.cookieStoreId ?? c.storeId ?? 'firefox-default');
+          const storeId = String(c.cookieStoreId ?? 'firefox-default');
           if (!this.#policy.isContainerAllowed(storeId)) {
             const err = new Error(`Cookie destination container "${storeId}" is outside session scope`);
             err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
@@ -637,24 +678,26 @@ export class FloorpNativeRuntime {
           }
           if (!this.#containers.has(storeId)) throw new Error(`Unknown container: ${storeId}`);
           const { domain, pathName } = parseDomainAndPath(c);
-          const cookie = {
-            name: String(c.name ?? ''),
+          if (!c.name || !domain) continue;
+          prepared.push({
+            name: String(c.name),
             value: String(c.value ?? ''),
             domain,
             path: pathName,
             httpOnly: Boolean(c.httpOnly ?? false),
             secure: Boolean(c.secure ?? true),
             cookieStoreId: storeId,
-          };
-          if (!cookie.name || !cookie.domain) continue;
-          this.#cookies.set(this.#cookieKey(storeId, cookie.domain, cookie.path, cookie.name), cookie);
-          importedCount++;
+          });
         }
-        return { importedCount };
+        for (const cookie of prepared) {
+          this.#cookies.set(this.#cookieKey(cookie.cookieStoreId, cookie.domain, cookie.path, cookie.name), cookie);
+        }
+        return { importedCount: prepared.length };
       }
 
       case METHODS.COOKIES_REMOVE: {
-        const storeId = String(params.cookieStoreId ?? params.storeId ?? 'firefox-default');
+        const norm = normalizeCookieParams(method, params);
+        const storeId = String(norm.cookieStoreId ?? 'firefox-default');
         if (!this.#policy.isContainerAllowed(storeId)) {
           const err = new Error(`Container "${storeId}" is outside session scope`);
           err.rpcCode = ERROR_CODES.PERMISSION_DENIED;

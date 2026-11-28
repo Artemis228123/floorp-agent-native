@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -18,9 +19,11 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.equal(manifest.permissions.includes('storage'), false, 'unused storage permission must be omitted');
   assert.equal(manifest.experiment_apis.agentNative.schema, 'experiment/schema.json');
 
-  // Cross-platform launchers exist
+  // Cross-platform launchers exist, and bin/native-host.sh has executable mode 100755 in Git index
   assert.equal(existsSync(path.join(ROOT, 'bin', 'native-host.cmd')), true);
   assert.equal(existsSync(path.join(ROOT, 'bin', 'native-host.sh')), true);
+  const gitMode = execFileSync('git', ['ls-files', '-s', 'bin/native-host.sh'], { cwd: ROOT, encoding: 'utf8' }).trim();
+  assert.match(gitMode, /^100755\b/, `bin/native-host.sh must be committed with executable mode 100755, got: ${gitMode}`);
 
   const schema = JSON.parse(readFileSync(path.join(ROOT, 'addon', 'experiment', 'schema.json'), 'utf8'));
   const declaredFns = schema[0].functions.map(f => f.name);
@@ -37,6 +40,7 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(apiSource, /AddonManager/, 'api.js must expose native AddonManager');
   assert.match(apiSource, /validateAddonInstallPath/, 'api.js must validate addon install paths');
   assert.match(apiSource, /allowedAddonDirs/, 'api.js must enforce allowlisted addon dirs');
+  assert.match(apiSource, /Services\.appinfo\?\.OS/, 'api.js must preserve case sensitivity on Linux filesystems');
   assert.match(apiSource, /Refusing to disable active agent-native/, 'api.js must prevent self-lockout disable');
 
   const childActor = readFileSync(path.join(ROOT, 'addon', 'actors', 'AgentNativeChild.sys.mjs'), 'utf8');
@@ -45,6 +49,9 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(childActor, /return 2;.*FILTER_REJECT/, 'TreeWalker filter must use FILTER_REJECT (2) to prune script/style subtrees');
   assert.match(childActor, /baseVal/, 'child actor must handle SVGAnimatedString href.baseVal');
   assert.match(childActor, /password:redacted/, 'child actor must redact password input values');
+  const childNoComments = childActor.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.doesNotMatch(childNoComments, /root\.textContent|' '\.repeat\(|querySelectorAll\?\.\('h1, h2'\)/, 'child actor must not materialize unbounded DOM textContent or heading arrays');
+  assert.match(childActor, /Action "select" requires a <select>\/combobox control/, 'child actor must restrict select action to selection controls');
   assert.match(childActor, /pagehide/, 'child actor must clear refs on pagehide');
   assert.match(childActor, /didDestroy\(\)/, 'child actor must clean up on didDestroy');
   assert.match(childActor, /AbortController/, 'child actor must manage listener lifecycle via AbortController');
@@ -58,6 +65,11 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(bgSource, /MAX_REPLY_BYTES/, 'background.js must guard serialized replies under Native Messaging 1 MiB limit');
   assert.match(bgSource, /safePostReply/, 'background.js must bind replies to the originating port instance');
   assert.match(bgSource, /computeLiveDiff/, 'background.js must support live page.diff');
+  assert.match(bgSource, /const stableKey =/, 'background.js computeLiveDiff must match by stableKey + reindexed');
+  assert.match(bgSource, /_truncatedForTransport/, 'background.js har.export must budget oversized first entries');
+  assert.match(bgSource, /_sizeUnknown/, 'background.js HAR finalization must report unknown transfer sizes explicitly');
+  assert.doesNotMatch(bgSource, /item\.byteSize/, 'background.js har.clear must sum item.bytes (never undefined item.byteSize)');
+  assert.match(bgSource, /case 'page\.peekSnapshot':[\s\S]*?unavailable: true/, 'background.js page.peekSnapshot must stay passive on cold cache');
 
   const combined = `${apiSource}\n${childActor}\n${bgSource}`;
   assert.doesNotMatch(combined, /remote-debugging-port|DevToolsClient|CDPClient|solveCaptcha|bypassTurnstile/i);

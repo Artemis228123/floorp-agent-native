@@ -10,6 +10,8 @@ import {
   ALL_CAPABILITIES,
   CAPABILITIES,
   createCapabilityPolicy,
+  isPathWithinRoots,
+  normalizeCookieParams,
   SAFE_DEFAULT_CAPABILITIES,
   scrubHeadersForAudit,
 } from '../../protocol/capabilities.mjs';
@@ -54,6 +56,41 @@ test('Native Messaging 4-byte LE framing handles split chunks, coalesced frames,
   const afterCorrupt = decoder.push(encodeNativeMessage(m1));
   assert.equal(afterCorrupt.length, 1);
   assert.deepEqual(afterCorrupt[0], m1);
+
+  // Coalesced [valid1, corruptJson, valid2] in ONE chunk MUST deliver BOTH valid frames without loss or stall!
+  const mixedIn = new PassThrough();
+  const mixedOut = new PassThrough();
+  const frameErrors = [];
+  const receivedIds = [];
+  const mixedBridge = attachNativeMessagingStreams(
+    mixedIn,
+    mixedOut,
+    (msg) => {
+      receivedIds.push(msg.id);
+      return { jsonrpc: '2.0', id: msg.id, result: 'ok' };
+    },
+    { onError: (err) => frameErrors.push(err) },
+  );
+  const mixedReplies = await new Promise((resolve) => {
+    const outDec2 = new NativeMessageDecoder();
+    const out = [];
+    mixedOut.on('data', (chunk) => {
+      for (const f of outDec2.push(chunk)) {
+        out.push(f);
+        if (out.length === 2) resolve(out);
+      }
+    });
+    mixedIn.write(Buffer.concat([
+      encodeNativeMessage(createRequest('before', METHODS.HEALTH)),
+      corruptFrame,
+      encodeNativeMessage(createRequest('after', METHODS.TABS_LIST)),
+    ]));
+  });
+  mixedBridge.detach();
+  assert.equal(frameErrors.length, 1);
+  assert.equal(frameErrors[0].malformedJsonFrame, true);
+  assert.deepEqual(receivedIds, ['before', 'after']);
+  assert.equal(mixedReplies.length, 2);
 
   // Concurrent non-blocking dispatch: a slow first frame must NOT block a coalesced second frame!
   const inStream = new PassThrough();
@@ -131,6 +168,24 @@ test('JSON-RPC request validation and least-privilege capability policy enforce 
   assert.equal(policy.canInvoke(METHODS.COOKIES_IMPORT_JAR, {
     cookies: [{ name: 'a', value: '1', domain: 'x.test', cookieStoreId: 'firefox-container-2' }],
   }).allowed, false, 'importJar must reject per-cookie disallowed container');
+  // storeId alias MUST be normalized & checked identically to cookieStoreId
+  assert.equal(policy.canInvoke(METHODS.COOKIES_SET, {
+    name: 'a', value: '1', domain: 'x.test', storeId: 'firefox-container-2',
+  }).allowed, false, 'storeId alias pointing to disallowed container must be denied');
+  assert.equal(policy.canInvoke(METHODS.COOKIES_SET, {
+    name: 'a', value: '1', domain: 'x.test', cookieStoreId: 'firefox-container-1', storeId: 'firefox-container-2',
+  }).allowed, false, 'conflicting cookieStoreId and storeId must be rejected');
+  assert.equal(policy.canInvoke(METHODS.COOKIES_IMPORT_JAR, {
+    cookies: [{ name: 'a', value: '1', domain: 'x.test', storeId: 'firefox-container-2' }],
+  }).allowed, false, 'importJar item storeId alias to disallowed container must be denied');
+  const normSet = normalizeCookieParams(METHODS.COOKIES_SET, { name: 'a', value: '1', storeId: 'firefox-container-1' });
+  assert.equal(normSet.cookieStoreId, 'firefox-container-1');
+  assert.equal('storeId' in normSet, false, 'normalized cookie params must drop storeId alias');
+
+  // Case-sensitive filesystem containment check rejects case-distinct sibling root on Unix
+  assert.equal(isPathWithinRoots('/Trusted/evil.xpi', ['/trusted'], false), false);
+  assert.equal(isPathWithinRoots('/trusted/ok.xpi', ['/trusted'], false), true);
+
   assert.equal(policy.canInvoke(METHODS.HAR_CLEAR, {}).allowed, false, 'unscoped har.clear must be denied inside container scope');
   assert.equal(policy.canInvoke(METHODS.HAR_CLEAR, { cookieStoreId: 'firefox-container-1' }).allowed, true);
 });

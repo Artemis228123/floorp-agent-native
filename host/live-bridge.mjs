@@ -1,14 +1,22 @@
 /**
  * Bidirectional Live Native Messaging <-> IPC Broker.
- * Hardened against reconnect correlation bugs, NaN bypasses, and cross-container leaks:
+ * Hardened against reconnect correlation bugs, NaN bypasses, alias confusion, and cross-container leaks:
  *  - Uses randomUUID() per bridge call so host restarts can NEVER collide with old in-flight replies
- *  - Defaults to SAFE_DEFAULT_CAPABILITIES (least privilege); opt-in explicitly for prefs/addons writes
- *  - Enforces allowedContainerIds where targets resolve (tabId lookup + list/export filtering)
+ *  - Defaults to SAFE_DEFAULT_CAPABILITIES (least privilege); opt-in explicitly for prefs/addons/cookie mutations
+ *  - Normalizes cookie destinations (`cookieStoreId` / `storeId`) BEFORE authorization and forwards ONLY normalized params
+ *  - Enforces session `allowedAddonDirs` (intersection with browser pref allowlist) before forwarding `addons.install`
+ *  - Enforces allowedContainerIds where targets resolve (tabId lookup + list/export/clear scoping)
  *  - Enforces policy & try/catch on browser-initiated sidebar agent.run frames
  */
 
 import { randomUUID } from 'node:crypto';
-import { createCapabilityPolicy, SAFE_DEFAULT_CAPABILITIES } from '../protocol/capabilities.mjs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+import {
+  createCapabilityPolicy,
+  isPathWithinRoots,
+  SAFE_DEFAULT_CAPABILITIES,
+} from '../protocol/capabilities.mjs';
 import {
   clampFiniteInt,
   createErrorResponse,
@@ -34,6 +42,42 @@ const TAB_TARGETED_METHODS = new Set([
   METHODS.HAR_EXPORT,
   METHODS.HAR_CLEAR,
 ]);
+
+function checkSessionAddonRoots(filePath, temporary, sessionRoots) {
+  if (!Array.isArray(sessionRoots) || sessionRoots.length === 0) return null;
+  if (typeof filePath !== 'string' || filePath.trim() === '' || filePath.includes('\0')) {
+    return 'Add-on filePath must be a non-empty local path without null bytes';
+  }
+  if (/^(?:\\\\|\/\/)/.test(filePath)) {
+    return 'Add-on filePath must be a local filesystem path (UNC/network/device paths are forbidden)';
+  }
+  const normalized = filePath.replace(/\\/g, '/');
+  if (normalized.split('/').includes('..')) {
+    return 'Add-on filePath must not contain parent-directory traversal ("..")';
+  }
+  if (!temporary && !/\.xpi$/i.test(normalized)) {
+    return 'Permanent add-on installation requires a .xpi package path';
+  }
+  let canonicalTarget = path.resolve(filePath);
+  if (existsSync(canonicalTarget)) {
+    if (lstatSync(canonicalTarget).isSymbolicLink()) {
+      return 'Add-on filePath must not be a symbolic link';
+    }
+    canonicalTarget = realpathSync(canonicalTarget);
+  }
+  const canonicalRoots = sessionRoots.map((r) => {
+    const resolved = path.resolve(String(r));
+    try {
+      return existsSync(resolved) ? realpathSync(resolved) : resolved;
+    } catch {
+      return resolved;
+    }
+  });
+  if (!isPathWithinRoots(canonicalTarget, canonicalRoots)) {
+    return 'Add-on filePath is outside session-configured allowedAddonDirs';
+  }
+  return null;
+}
 
 export class LiveNativeMessagingBridge {
   #input;
@@ -133,7 +177,7 @@ export class LiveNativeMessagingBridge {
       const id = frame.id ?? null;
       const perm = this.#policy.canInvoke(frame.method, frame.params ?? {});
       if (!perm.allowed) {
-        return createErrorResponse(id, ERROR_CODES.PERMISSION_DENIED, perm.reason);
+        return createErrorResponse(id, perm.code ?? ERROR_CODES.PERMISSION_DENIED, perm.reason);
       }
       try {
         if (frame.method === METHODS.AGENT_RUN) {
@@ -160,40 +204,52 @@ export class LiveNativeMessagingBridge {
     }
     const perm = this.#policy.canInvoke(check.method, check.params);
     if (!perm.allowed) {
-      return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, perm.reason);
+      return createErrorResponse(check.id, perm.code ?? ERROR_CODES.PERMISSION_DENIED, perm.reason);
+    }
+    const normalizedParams = perm.normalizedParams ?? check.params;
+
+    if (check.method === METHODS.ADDONS_INSTALL) {
+      const sessionErr = checkSessionAddonRoots(
+        normalizedParams.filePath,
+        Boolean(normalizedParams.temporary),
+        this.#policy.getAllowedAddonDirs(),
+      );
+      if (sessionErr) {
+        return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, sessionErr);
+      }
     }
 
     if (check.method === METHODS.AGENT_RUN) {
       try {
-        return createResponse(check.id, await this.#agentRunner.runTask(check.params));
+        return createResponse(check.id, await this.#agentRunner.runTask(normalizedParams));
       } catch (err) {
         return createErrorResponse(check.id, ERROR_CODES.INTERNAL_ERROR, err instanceof Error ? err.message : String(err));
       }
     }
     if (check.method === METHODS.AGENT_STATUS) {
-      return createResponse(check.id, this.#agentRunner.getStatus(check.params.runId));
+      return createResponse(check.id, this.#agentRunner.getStatus(normalizedParams.runId));
     }
     if (check.method === METHODS.AGENT_CANCEL) {
-      return createResponse(check.id, this.#agentRunner.cancel(check.params.runId));
+      return createResponse(check.id, this.#agentRunner.cancel(normalizedParams.runId));
     }
 
     try {
       // Enforce container scope where tabId targets resolve!
       const allowedContainers = this.#policy.getAllowedContainerIds();
-      if (allowedContainers && TAB_TARGETED_METHODS.has(check.method) && check.params.tabId !== undefined) {
+      if (allowedContainers && TAB_TARGETED_METHODS.has(check.method) && normalizedParams.tabId !== undefined) {
         const tabsReply = await this.#sendRawToBrowser(METHODS.TABS_LIST, {});
         if (tabsReply?.error || !Array.isArray(tabsReply?.result)) {
           return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, 'Unable to verify tab container scope');
         }
-        const targetTab = tabsReply.result.find(t => t.tabId === Number(check.params.tabId));
+        const targetTab = tabsReply.result.find(t => t.tabId === Number(normalizedParams.tabId));
         if (targetTab && !this.#policy.isContainerAllowed(targetTab.cookieStoreId)) {
           return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, `Tab ${targetTab.tabId} belongs to container "${targetTab.cookieStoreId}" outside session scope`);
         }
       }
 
       const forwardParams = allowedContainers && (check.method === METHODS.HAR_EXPORT || check.method === METHODS.HAR_CLEAR)
-        ? { ...check.params, allowedContainerIds: allowedContainers }
-        : check.params;
+        ? { ...normalizedParams, allowedContainerIds: allowedContainers }
+        : normalizedParams;
 
       const browserReply = await this.#sendRawToBrowser(check.method, forwardParams);
       if (browserReply.error) {

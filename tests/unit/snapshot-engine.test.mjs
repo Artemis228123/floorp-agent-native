@@ -100,6 +100,27 @@ test('Compact @eN ARIA snapshot handles real modal ancestry without data-in-moda
   assert.equal(closedChild, undefined, 'descendants of closed <dialog> must be excluded by default');
   assert.equal(modalSnap.nodes.some(n => n.label === 'Not editable'), false, 'contenteditable="false" must not be indexed as textbox');
 
+  // Hidden ancestor around <dialog open> must NEVER block visible controls;
+  // plain role="dialog" without aria-modal="true" must NOT block background controls;
+  // stacked visible modals must mark underlying modal controls as obscured by the top modal!
+  const hiddenDialogHtml = `<html><body><button aria-label="Visible">Visible</button><div hidden><dialog open aria-label="HiddenModal"><button>InsideHidden</button></dialog></div><div role="dialog" aria-label="NonModal"><button>Modeless</button></div></body></html>`;
+  const hiddenDialogSnap = buildAriaSnapshot(hiddenDialogHtml);
+  assert.equal(hiddenDialogSnap.blockingModal, null);
+  assert.equal(hiddenDialogSnap.nodes.find(n => n.label === 'Visible').actionable, true);
+
+  const stackedModalHtml = `<html><body>
+    <button aria-label="PageBtn">PageBtn</button>
+    <dialog open aria-label="FirstModal"><button aria-label="FirstBtn">FirstBtn</button></dialog>
+    <dialog open aria-label="TopModal"><button aria-label="TopBtn">TopBtn</button></dialog>
+  </body></html>`;
+  const stackedSnap = buildAriaSnapshot(stackedModalHtml);
+  assert.equal(stackedSnap.blockingModal, 'TopModal');
+  assert.equal(stackedSnap.nodes.find(n => n.label === 'PageBtn').obscuredBy, 'TopModal');
+  assert.equal(stackedSnap.nodes.find(n => n.label === 'FirstBtn').obscuredBy, 'TopModal', 'underlying dialog button must be obscured by top active modal');
+  assert.equal(stackedSnap.nodes.find(n => n.label === 'FirstBtn').actionable, false);
+  assert.equal(stackedSnap.nodes.find(n => n.label === 'TopBtn').obscuredBy, null);
+  assert.equal(stackedSnap.nodes.find(n => n.label === 'TopBtn').actionable, true);
+
   // Tightened humanGate detection avoids false positives on normal docs mentioning Turnstile
   const docsPage = detectHumanGate('<html><head><title>Cloudflare Docs</title></head><body><p>How to configure Turnstile widget keys in your app.</p></body></html>');
   assert.equal(docsPage.detected, false);
@@ -147,6 +168,13 @@ test('Turn-to-turn diff handles URL fullReset, humanGate transitions, stable-key
   assert.equal(gateCleared.humanGateChanged, true);
   assert.equal(gateCleared.humanGate.detected, false);
   assert.match(gateCleared.text, /human_gate_cleared/i);
+
+  // Navigating away from a gated URL to an ungated URL must report fullReset AND humanGateChanged: true!
+  const navAwayFromGate = diffAriaSnapshots(gateSnap, otherUrlSnap);
+  assert.equal(navAwayFromGate.fullReset, true);
+  assert.equal(navAwayFromGate.resetReason, 'url_changed');
+  assert.equal(navAwayFromGate.humanGateChanged, true);
+  assert.equal(navAwayFromGate.humanGate.detected, false);
 
   // EphemeralRefRegistry WeakRef invalidation
   const reg = new EphemeralRefRegistry();

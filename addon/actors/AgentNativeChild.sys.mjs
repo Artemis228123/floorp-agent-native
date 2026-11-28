@@ -104,10 +104,22 @@ export class AgentNativeChild extends JSWindowActorChild {
   #detectHumanGate(doc) {
     const title = (doc.title ?? '').trim();
     const hasChallengeFrame = Boolean(doc.querySelector?.('iframe[src*="turnstile"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .cf-turnstile, .g-recaptcha, .h-captcha'));
-    const headingsText = Array.from(doc.querySelectorAll?.('h1, h2') ?? [])
-      .slice(0, 6)
-      .map(h => h.textContent ?? '')
-      .join(' ');
+    // Bounded heading scan (never materialize full querySelectorAll('h1, h2') on massive pages)
+    const headingParts = [];
+    const scanRoot = doc.body ?? doc.documentElement;
+    if (scanRoot && typeof doc.createTreeWalker === 'function') {
+      const walker = doc.createTreeWalker(scanRoot, 1 /* SHOW_ELEMENT */);
+      let seen = 0;
+      let el;
+      while (headingParts.length < 6 && seen++ < 300 && (el = walker.nextNode())) {
+        const tag = el.tagName?.toLowerCase();
+        if (tag === 'h1' || tag === 'h2') {
+          const txt = (el.textContent ?? '').slice(0, 200).trim();
+          if (txt) headingParts.push(txt);
+        }
+      }
+    }
+    const headingsText = headingParts.join(' ');
     if (hasChallengeFrame || CHALLENGE_TITLE_RE.test(title) || CHALLENGE_WIDGET_RE.test(headingsText) || /verify\s+you\s+are\s+human|two-factor\s+authentication/i.test(headingsText)) {
       return {
         detected: true,
@@ -223,17 +235,22 @@ export class AgentNativeChild extends JSWindowActorChild {
     };
     const walker = doc.createTreeWalker(root, 1 /* SHOW_ELEMENT */, filter);
     let visited = 0;
+    let traversedTextChars = 0;
     let node;
     while (!truncated && visited++ < MAX_VISITED_DOM_NODES && (node = walker.nextNode())) {
       const tag = node.tagName.toLowerCase();
       if (/^h[1-6]$/.test(tag)) {
-        const txt = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+        const txt = (node.textContent ?? '').slice(0, 512).replace(/\s+/g, ' ').trim();
+        traversedTextChars += txt.length;
         if (txt) pushBlock(`${'#'.repeat(Number(tag[1]))} ${txt}`);
       } else if (tag === 'tr') {
         const cells = Array.from(node.children ?? [])
           .filter(c => c.tagName && /^(?:th|td)$/i.test(c.tagName))
-          .map(c => (c.textContent ?? '').replace(/\s+/g, ' ').trim());
-        if (cells.length > 0) pushBlock(`| ${cells.join(' | ')} |`);
+          .slice(0, 24)
+          .map(c => (c.textContent ?? '').slice(0, 256).replace(/\s+/g, ' ').trim());
+        const row = cells.join(' | ');
+        traversedTextChars += row.length;
+        if (cells.length > 0) pushBlock(`| ${row} |`);
       } else if (tag === 'a') {
         const href = safeHref(node);
         if (href && !/^(?:javascript|data|vbscript):/i.test(href) && !seenHref.has(href) && links.length < 40) {
@@ -242,7 +259,8 @@ export class AgentNativeChild extends JSWindowActorChild {
           links.push(`[${idx}] ${href}`);
         }
       } else if (tag === 'p' || tag === 'li' || tag === 'pre') {
-        const txt = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+        const txt = (node.textContent ?? '').slice(0, 4096).replace(/\s+/g, ' ').trim();
+        traversedTextChars += txt.length;
         if (txt) pushBlock(tag === 'li' ? `- ${txt}` : tag === 'pre' ? `\`\`\`\n${txt}\n\`\`\`` : txt);
       }
     }
@@ -252,9 +270,10 @@ export class AgentNativeChild extends JSWindowActorChild {
     }
 
     const markdown = blocks.join('\n').trim();
-    const rawApproxChars = Math.max(markdown.length, (root.textContent?.length ?? 0) * 3);
+    // Arithmetic-only bounded estimate (never walks full DOM text or allocates padding strings)
+    const rawApproxChars = Math.max(markdown.length, traversedTextChars * 3 + visited * 40);
     const compactTokens = estimateTokensCompact(markdown);
-    const rawTokens = estimateTokensCompact(' '.repeat(rawApproxChars));
+    const rawTokens = Math.max(compactTokens, Math.ceil(rawApproxChars / 4));
     return {
       mode: 'read',
       title,
@@ -456,6 +475,11 @@ export class AgentNativeChild extends JSWindowActorChild {
         : { ok: true, ref, action, value: el.value };
     }
     if (action === 'select') {
+      const tag = el.tagName?.toLowerCase() ?? '';
+      const role = inferRole(el, tag);
+      if (isPassword || (tag !== 'select' && role !== 'combobox' && role !== 'listbox')) {
+        return { ok: false, code: 'INVALID_ACTION', error: `Action "select" requires a <select>/combobox control, not <${tag}>` };
+      }
       el.value = String(value ?? '');
       const evInit = Cu.cloneInto({ bubbles: true }, this.contentWindow);
       el.dispatchEvent(new this.contentWindow.Event('change', evInit));

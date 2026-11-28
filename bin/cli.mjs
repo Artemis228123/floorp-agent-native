@@ -13,7 +13,7 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -225,7 +225,7 @@ export async function startWorkbenchServer(runtime, port = 0) {
         let actView = null;
         if (primaryTabId !== null) {
           [readView, actView] = await Promise.all([
-            runtime.invoke(METHODS.PAGE_READ, { tabId: primaryTabId }).catch(() => null),
+            runtime.invoke(METHODS.PAGE_READ, { tabId: primaryTabId, passive: true }).catch(() => null),
             runtime.invoke(METHODS.PAGE_PEEK_SNAPSHOT, { tabId: primaryTabId }).catch(() => null),
           ]);
         }
@@ -339,6 +339,21 @@ async function runDoctor(flags) {
   ]) {
     const ok = existsSync(path.join(REPO_ROOT, rel));
     checks.push({ check: `file:${rel}`, ok, detail: ok ? 'present' : 'missing' });
+  }
+
+  if (process.platform !== 'win32') {
+    const shPath = path.join(REPO_ROOT, 'bin', 'native-host.sh');
+    let execOk = false;
+    try {
+      execOk = (statSync(shPath).mode & 0o111) !== 0;
+    } catch {
+      execOk = false;
+    }
+    checks.push({
+      check: 'launcher-executable:bin/native-host.sh',
+      ok: execOk,
+      detail: execOk ? 'executable bit set' : 'missing +x permission; run chmod +x bin/native-host.sh',
+    });
   }
 
   let liveReachable = false;

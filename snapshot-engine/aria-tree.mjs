@@ -153,7 +153,8 @@ function isHiddenByAttrs(attrs) {
 function isBlockingModalElement(tag, attrs) {
   if (isHiddenByAttrs(attrs)) return null;
   const isOpenDialog = tag === 'dialog' && 'open' in attrs;
-  const isAriaModal = attrs['aria-modal'] === 'true' || (attrs.role === 'dialog' && attrs['aria-modal'] !== 'false' && tag !== 'dialog');
+  // Require explicit aria-modal="true" for ARIA dialogs (plain role="dialog" is non-modal!)
+  const isAriaModal = attrs['aria-modal'] === 'true';
   if (!isOpenDialog && !isAriaModal) return null;
   return attrs['aria-label'] || attrs.id || 'blocking-modal';
 }
@@ -208,20 +209,44 @@ export function buildAriaSnapshot(rawHtml, options = {}) {
 
   const tokens = tokenizeHtmlTags(stripped);
 
-  // Pass 1: find active top-most blocking modal (if any)
-  let blockingModal = null;
-  for (const tok of tokens) {
-    if (!tok.isClose && tok.attrs) {
-      const m = isBlockingModalElement(tok.tag, tok.attrs);
-      if (m) blockingModal = m;
+  // Pass 1: track visibility through real DOM ancestry to identify the top-most VISIBLE blocking modal
+  let activeModal = null; // { tokenIdx, label }
+  {
+    const visStack = [];
+    let visHiddenDepth = 0;
+    for (let idx = 0; idx < tokens.length; idx++) {
+      const tok = tokens[idx];
+      if (tok.isClose) {
+        for (let s = visStack.length - 1; s >= 0; s--) {
+          if (visStack[s].tag === tok.tag) {
+            for (let k = visStack.length - 1; k >= s; k--) {
+              if (visStack.pop().hidden) visHiddenDepth--;
+            }
+            break;
+          }
+        }
+        continue;
+      }
+      const attrs = tok.attrs;
+      const selfHidden = isHiddenByAttrs(attrs) || (tok.tag === 'dialog' && !('open' in attrs));
+      const effectivelyVisible = visHiddenDepth === 0 && !selfHidden;
+      if (effectivelyVisible) {
+        const label = isBlockingModalElement(tok.tag, attrs);
+        if (label) activeModal = { tokenIdx: idx, label };
+      }
+      if (!tok.selfClosing) {
+        visStack.push({ tag: tok.tag, hidden: selfHidden });
+        if (selfHidden) visHiddenDepth++;
+      }
     }
   }
+  const blockingModal = activeModal?.label ?? null;
 
-  // Pass 2: walk tag tokens maintaining real DOM ancestry stack (hidden + active modal containment)
-  const stack = []; // { tag, hidden, modalLabel }
+  // Pass 2: walk tag tokens maintaining real DOM ancestry stack (hidden + exact active modal identity)
+  const stack = []; // { tag, hidden, isActiveModal }
   const nodes = [];
   let hiddenDepth = 0;
-  let inBlockingModalDepth = 0;
+  let inActiveModalDepth = 0;
 
   for (let idx = 0; idx < tokens.length && nodes.length < maxNodes; idx++) {
     const tok = tokens[idx];
@@ -231,7 +256,7 @@ export function buildAriaSnapshot(rawHtml, options = {}) {
           for (let k = stack.length - 1; k >= s; k--) {
             const popped = stack.pop();
             if (popped.hidden) hiddenDepth--;
-            if (popped.modalLabel) inBlockingModalDepth--;
+            if (popped.isActiveModal) inActiveModalDepth--;
           }
           break;
         }
@@ -241,14 +266,14 @@ export function buildAriaSnapshot(rawHtml, options = {}) {
 
     const attrs = tok.attrs;
     const selfHidden = isHiddenByAttrs(attrs) || (tok.tag === 'dialog' && !('open' in attrs));
-    const modalLabel = isBlockingModalElement(tok.tag, attrs);
+    const isActiveModal = Boolean(activeModal && idx === activeModal.tokenIdx);
     const effectiveHidden = hiddenDepth > 0 || selfHidden;
-    const insideModal = inBlockingModalDepth > 0 || Boolean(modalLabel);
+    const insideActiveModal = inActiveModalDepth > 0 || isActiveModal;
 
     if (!tok.selfClosing) {
-      stack.push({ tag: tok.tag, hidden: selfHidden, modalLabel });
+      stack.push({ tag: tok.tag, hidden: selfHidden, isActiveModal });
       if (selfHidden) hiddenDepth++;
-      if (modalLabel) inBlockingModalDepth++;
+      if (isActiveModal) inActiveModalDepth++;
     }
 
     const role = inferRole(tok.tag, attrs);
@@ -283,7 +308,7 @@ export function buildAriaSnapshot(rawHtml, options = {}) {
 
     const disabled = 'disabled' in attrs || attrs['aria-disabled'] === 'true';
     const obscuredBy = attrs['data-obscured-by']
-      || (blockingModal && !insideModal ? blockingModal : null);
+      || (blockingModal && !insideActiveModal ? blockingModal : null);
 
     const innerText = sanitizeControlChars(decodeHtmlEntities(innerRaw.replace(/<[^>]+>/g, ' '))).replace(/\s+/g, ' ').trim();
     const label = sanitizeControlChars(

@@ -105,12 +105,20 @@ function validateAddonInstallPath(filePath, temporary) {
   if (roots.length === 0) {
     throw new Error(`Add-on install blocked: set string pref "${ALLOWED_ADDON_DIRS_PREF}" to a semicolon-separated list of trusted local directories first`);
   }
-  const canonicalPath = file.path.replace(/\\/g, '/').toLowerCase();
+  // Preserve exact case on case-sensitive Unix filesystems; only fold case on Windows/macOS
+  const osName = String(Services.appinfo?.OS ?? '');
+  const caseInsensitive = osName === 'WINNT' || osName === 'Darwin';
+  const norm = (p) => {
+    const s = String(p).replace(/\\/g, '/').replace(/\/+$/, '');
+    return caseInsensitive ? s.toLowerCase() : s;
+  };
+  const canonicalPath = norm(file.path);
   const inAllowedRoot = roots.some((root) => {
     try {
       const rf = new FileUtils.File(root);
       rf.normalize();
-      const base = rf.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      if (rf.exists() && rf.isSymlink()) return false;
+      const base = norm(rf.path);
       return canonicalPath === base || canonicalPath.startsWith(`${base}/`);
     } catch {
       return false;

@@ -1,8 +1,11 @@
 /**
  * Exact Firefox / Floorp Native Messaging binary framing.
  * Format: 4-byte unsigned 32-bit little-endian byte length followed by UTF-8 JSON payload.
- * Hardened against framing DoS & deadlocks:
- *  - Consumes frame bytes BEFORE JSON.parse so corrupt JSON never wedges or grows #buffer
+ * Hardened against framing DoS, frame drops, & deadlocks:
+ *  - Consumes frame bytes BEFORE JSON.parse so corrupt JSON never wedges #buffer
+ *  - Reports recoverable per-frame JSON parse errors via callback/pushWithErrors without losing
+ *    valid frames before OR after the corrupt frame in the same coalesced chunk
+ *  - Treats invalid frame lengths (0 or > maxBytes) as fatal framing errors
  *  - Dispatches decoded frames concurrently so coalesced agent.run + RPC reply never deadlock
  *  - Handles outputStream 'error' (EPIPE) cleanly without crashing Node
  */
@@ -32,11 +35,18 @@ export class NativeMessageDecoder {
     return this.#buffer.length;
   }
 
-  push(chunk) {
+  /**
+   * Decode all complete frames from `chunk`.
+   * Invalid frame lengths throw immediately (`err.fatalFraming = true`).
+   * Corrupt JSON frames are reported to `onFrameError` (when supplied) so valid frames
+   * earlier AND later in the same chunk are all delivered without stalls or loss.
+   */
+  push(chunk, onFrameError = null) {
     const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     this.#buffer = this.#buffer.length === 0 ? incoming : Buffer.concat([this.#buffer, incoming]);
 
     const messages = [];
+    let firstParseErr = null;
     while (this.#buffer.length >= 4) {
       const msgLen = this.#buffer.readUInt32LE(0);
       if (msgLen === 0 || msgLen > this.#maxBytes) {
@@ -57,8 +67,16 @@ export class NativeMessageDecoder {
         messages.push(JSON.parse(payloadBuf.toString('utf8')));
       } catch (parseErr) {
         parseErr.malformedJsonFrame = true;
-        throw parseErr;
+        if (typeof onFrameError === 'function') {
+          onFrameError(parseErr);
+        } else if (!firstParseErr) {
+          firstParseErr = parseErr;
+        }
       }
+    }
+    if (firstParseErr && typeof onFrameError !== 'function') {
+      firstParseErr.decodedMessages = messages;
+      throw firstParseErr;
     }
     return messages;
   }
@@ -82,7 +100,7 @@ export function attachNativeMessagingStreams(inputStream, outputStream, onMessag
     if (detached) return;
     let frames;
     try {
-      frames = decoder.push(chunk);
+      frames = decoder.push(chunk, (frameErr) => options.onError?.(frameErr));
     } catch (err) {
       options.onError?.(err);
       if (err?.fatalFraming) {

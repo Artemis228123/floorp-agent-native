@@ -129,12 +129,32 @@ test('LiveNativeMessagingBridge enforces least-privilege defaults, container sco
   t.after(() => addonSide2.detach());
 
   const scopedBridge = new LiveNativeMessagingBridge(b2h2, h2b2, {
-    policy: createCapabilityPolicy(ALL_CAPABILITIES, { allowedContainerIds: ['firefox-container-1'] }),
+    policy: createCapabilityPolicy(ALL_CAPABILITIES, {
+      allowedContainerIds: ['firefox-container-1'],
+      allowedAddonDirs: [path.join(tmpdir(), 'only-this-session-root')],
+    }),
   });
   t.after(() => scopedBridge.close());
 
   const crossTabRead = await scopedBridge.handleJsonRpc(createRequest(50, METHODS.PAGE_READ, { tabId: c2Tab.tabId }));
   assert.equal(crossTabRead.error.code, ERROR_CODES.PERMISSION_DENIED, 'cross-container tabId read must be denied');
+
+  // storeId alias bypass attempts on LiveNativeMessagingBridge MUST be blocked before reaching browser!
+  const aliasSet = await scopedBridge.handleJsonRpc(createRequest(52, METHODS.COOKIES_SET, {
+    name: 'sneaky', value: 'v', domain: 'x.test', storeId: 'firefox-container-2',
+  }));
+  assert.equal(aliasSet.error.code, ERROR_CODES.PERMISSION_DENIED);
+  const aliasJar = await scopedBridge.handleJsonRpc(createRequest(53, METHODS.COOKIES_IMPORT_JAR, {
+    cookies: [{ name: 'sneaky', value: 'v', domain: 'x.test', storeId: 'firefox-container-2' }],
+  }));
+  assert.equal(aliasJar.error.code, ERROR_CODES.PERMISSION_DENIED);
+
+  // Session allowedAddonDirs enforced by LiveNativeMessagingBridge before forwarding to browser
+  const outsideSessionAddon = await scopedBridge.handleJsonRpc(createRequest(54, METHODS.ADDONS_INSTALL, {
+    filePath: path.join(tmpdir(), 'different-root', 'evil.xpi'),
+    temporary: false,
+  }));
+  assert.equal(outsideSessionAddon.error.code, ERROR_CODES.PERMISSION_DENIED);
 
   const scopedTabs = await scopedBridge.invoke(METHODS.TABS_LIST);
   assert.ok(scopedTabs.every(tab => tab.cookieStoreId === 'firefox-container-1'));
@@ -262,6 +282,11 @@ test('Extended primitives: minimized background windows, cookie jar import/expor
   assert.equal(pwFill.redacted, true, 'password fill result must mark redacted');
   assert.equal(pwFill.value, undefined, 'password fill result must never echo secret value');
   assert.equal(JSON.stringify(pwFill).includes('my-secret-pw'), false);
+  // select action on password input MUST be rejected and never expose or mutate secret value!
+  await assert.rejects(
+    runtime.invoke(METHODS.PAGE_ACT, { tabId: pwTab.tabId, ref: pwSnap.nodes[0].ref, action: 'select', value: 'leaked-pw' }),
+    /requires a <select>\/combobox control/i,
+  );
 
   // Extended actions: scroll, check, uncheck, select, pressKey
   const snap = await runtime.invoke(METHODS.PAGE_SNAPSHOT, { tabId: 1 });

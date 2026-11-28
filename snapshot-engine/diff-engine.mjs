@@ -58,13 +58,16 @@ export function diffAriaSnapshots(prevSnapshot, nextSnapshot) {
 
   if (!prevSnapshot || navReset) {
     const fullTokens = estimateTokens(nextSnapshot.text);
+    const prevGate = Boolean(prevSnapshot?.humanGate?.detected);
+    const nextGate = Boolean(nextSnapshot.humanGate?.detected);
+    const humanGateChanged = prevSnapshot ? prevGate !== nextGate : nextGate;
     return {
       mode: 'diff',
       fullReset: true,
       resetReason: navReset ? 'url_changed' : 'initial_snapshot',
       fromVersion: prevSnapshot?.snapshotVersion ?? null,
       toVersion: nextSnapshot.snapshotVersion,
-      humanGateChanged: Boolean(nextSnapshot.humanGate?.detected),
+      humanGateChanged,
       humanGate: nextSnapshot.humanGate ?? { detected: false, reason: null },
       added: nextSnapshot.nodes,
       changed: [],

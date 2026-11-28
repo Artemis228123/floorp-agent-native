@@ -1,16 +1,27 @@
 /**
  * Hardened Local Warm IPC Daemon (Windows Named Pipe / Owner-Private Unix Domain Socket).
  * Security & Bounded-Memory Invariants:
- *  - On Unix, creates socket inside a 0o700 user-private runtime directory (never world-writable /tmp)
- *    with chmod 0o600, and probes existing sockets before stale cleanup (refuses to hijack a live listener!)
+ *  - On Unix, verifies dedicated owner-private directory (`0o700`, owned by current UID, not symlink);
+ *    NEVER chmods a pre-existing shared directory and fails startup on unsafe permissions
+ *  - Enforces `chmod 0o600` on the Unix socket (fails startup if securing fails)
+ *  - Serializes stale-socket cleanup + bind with an exclusive lock file, and ONLY unlinks an existing
+ *    socket on unambiguous `ECONNREFUSED` (never on timeout, EACCES, or live connections)
  *  - Optional per-session `authToken` verified via UTF-8 byte-length `timingSafeEqual`
  *  - Caps max concurrent clients (default 64) + idle socket timeout + per-line MAX_IPC_LINE_BYTES
- *  - Uses streaming `StringDecoder('utf8')` and serialized per-socket dispatch with pause/resume backpressure
+ *  - True writable backpressure: pauses reads and awaits `drain` before dispatching the next queued RPC
  *  - `sendIpcRequest` rejects promptly on premature close/end and enforces MAX_IPC_LINE_BYTES
  */
 
 import { timingSafeEqual } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  rmSync,
+} from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,9 +40,29 @@ export function defaultUnixRuntimeDir() {
   const base = xdg && xdg.trim()
     ? path.join(xdg, 'floorp-agent-native')
     : path.join(os.homedir(), '.local', 'state', 'floorp-agent-native');
-  mkdirSync(base, { recursive: true, mode: 0o700 });
-  try { chmodSync(base, 0o700); } catch {}
+  ensureOwnerPrivateDir(base, true);
   return base;
+}
+
+function ensureOwnerPrivateDir(dir, allowCreateAndHarden) {
+  const existed = existsSync(dir);
+  if (!existed) {
+    if (!allowCreateAndHarden) {
+      throw new Error(`IPC socket parent directory does not exist: ${dir}`);
+    }
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+  }
+  const stat = lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`IPC socket parent must be a real directory (not symlink): ${dir}`);
+  }
+  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+    throw new Error(`IPC socket parent directory is owned by another UID: ${dir}`);
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new Error(`IPC socket parent directory has unsafe group/other permissions (${(stat.mode & 0o777).toString(8)}); require 0700: ${dir}`);
+  }
 }
 
 export function defaultIpcEndpoint(sessionId = 'default') {
@@ -42,54 +73,41 @@ export function defaultIpcEndpoint(sessionId = 'default') {
   return path.join(defaultUnixRuntimeDir(), `${safe}.sock`);
 }
 
-function probeLiveUnixSocket(socketPath, timeoutMs = 400) {
+/**
+ * Probe an existing Unix socket strictly:
+ *  - 'live'      -> connection succeeded (active daemon; MUST refuse to replace)
+ *  - 'stale'     -> unambiguous ECONNREFUSED / ENOENT (safe to unlink while holding bind lock)
+ *  - 'ambiguous' -> timeout, EACCES, EPERM, or other error (MUST preserve existing endpoint and fail!)
+ */
+function probeUnixSocketStatus(socketPath, timeoutMs = 400) {
   return new Promise((resolve) => {
     const probe = net.createConnection(socketPath);
-    const timer = setTimeout(() => {
-      probe.destroy();
-      resolve(false);
-    }, timeoutMs);
-    probe.once('connect', () => {
+    let settled = false;
+    const done = (status) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       probe.destroy();
-      resolve(true);
-    });
-    probe.once('error', () => {
-      clearTimeout(timer);
-      probe.destroy();
-      resolve(false);
+      resolve(status);
+    };
+    const timer = setTimeout(() => done('ambiguous'), timeoutMs);
+    probe.once('connect', () => done('live'));
+    probe.once('error', (err) => {
+      if (err?.code === 'ECONNREFUSED' || err?.code === 'ENOENT') {
+        done('stale');
+      } else {
+        done('ambiguous');
+      }
     });
   });
 }
 
 export async function startIpcDaemon(runtime, options = {}) {
+  const isCustomEndpoint = Boolean(options.endpoint);
   const endpoint = options.endpoint ?? defaultIpcEndpoint(options.sessionId);
   const maxClients = clampFiniteInt(options.maxClients, 64, 1, 512, 'maxClients');
   const idleTimeoutMs = clampFiniteInt(options.idleTimeoutMs, 60_000, 1000, 600_000, 'idleTimeoutMs');
   const authToken = typeof options.authToken === 'string' && options.authToken.length > 0 ? options.authToken : null;
-
-  if (process.platform !== 'win32') {
-    const dir = path.dirname(endpoint);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try { chmodSync(dir, 0o700); } catch {}
-
-    if (existsSync(endpoint)) {
-      const stat = lstatSync(endpoint);
-      if (!stat.isSocket()) {
-        throw new Error(`Refusing to remove non-socket path at IPC endpoint: ${endpoint}`);
-      }
-      if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
-        throw new Error(`Refusing to touch IPC socket owned by another UID: ${endpoint}`);
-      }
-      const alive = await probeLiveUnixSocket(endpoint);
-      if (alive) {
-        const err = new Error(`IPC endpoint is already occupied by a live daemon: ${endpoint}`);
-        err.code = 'EADDRINUSE';
-        throw err;
-      }
-      rmSync(endpoint, { force: true });
-    }
-  }
 
   const sockets = new Set();
   const server = net.createServer((socket) => {
@@ -105,17 +123,34 @@ export async function startIpcDaemon(runtime, options = {}) {
     let pendingText = '';
     const queue = [];
     let processing = false;
+    let waitingDrain = false;
     let closed = false;
 
-    const writeReply = (obj) => {
-      if (closed || socket.destroyed) return;
-      const ok = socket.write(`${JSON.stringify(obj)}\n`);
-      if (!ok) {
-        socket.pause();
-        socket.once('drain', () => {
-          if (!closed && !socket.destroyed && queue.length < 16) socket.resume();
-        });
+    const maybeResume = () => {
+      if (!closed && !socket.destroyed && !waitingDrain && queue.length < 16) {
+        socket.resume();
       }
+    };
+
+    const writeReplyWithBackpressure = (obj) => {
+      if (closed || socket.destroyed) return Promise.resolve();
+      const ok = socket.write(`${JSON.stringify(obj)}\n`);
+      if (ok) return Promise.resolve();
+      waitingDrain = true;
+      socket.pause();
+      return new Promise((resolve) => {
+        const finish = () => {
+          waitingDrain = false;
+          socket.off('drain', finish);
+          socket.off('close', finish);
+          socket.off('error', finish);
+          maybeResume();
+          resolve();
+        };
+        socket.once('drain', finish);
+        socket.once('close', finish);
+        socket.once('error', finish);
+      });
     };
 
     const drainQueue = async () => {
@@ -127,20 +162,18 @@ export async function startIpcDaemon(runtime, options = {}) {
           try {
             const msg = JSON.parse(line);
             if (authToken && !safeTokenEquals(authToken, msg?.authToken)) {
-              writeReply(createErrorResponse(msg?.id ?? null, ERROR_CODES.AUTH_REQUIRED, 'Missing or invalid IPC authToken'));
+              await writeReplyWithBackpressure(createErrorResponse(msg?.id ?? null, ERROR_CODES.AUTH_REQUIRED, 'Missing or invalid IPC authToken'));
               continue;
             }
             const reply = await runtime.handleJsonRpc(msg);
-            writeReply(reply);
+            await writeReplyWithBackpressure(reply);
           } catch (err) {
-            writeReply(createErrorResponse(null, ERROR_CODES.PARSE_ERROR, err instanceof Error ? err.message : 'Invalid JSON'));
+            await writeReplyWithBackpressure(createErrorResponse(null, ERROR_CODES.PARSE_ERROR, err instanceof Error ? err.message : 'Invalid JSON'));
           }
         }
       } finally {
         processing = false;
-        if (!closed && !socket.destroyed && queue.length < 16) {
-          socket.resume();
-        }
+        maybeResume();
       }
     };
 
@@ -152,7 +185,7 @@ export async function startIpcDaemon(runtime, options = {}) {
         pendingText = pendingText.slice(nl + 1);
         if (!line) continue;
         if (Buffer.byteLength(line, 'utf8') > MAX_IPC_LINE_BYTES) {
-          writeReply(createErrorResponse(null, ERROR_CODES.MESSAGE_TOO_LARGE, 'IPC line exceeds max byte limit'));
+          socket.write(`${JSON.stringify(createErrorResponse(null, ERROR_CODES.MESSAGE_TOO_LARGE, 'IPC line exceeds max byte limit'))}\n`);
           socket.destroy();
           return;
         }
@@ -160,7 +193,7 @@ export async function startIpcDaemon(runtime, options = {}) {
         if (queue.length >= 16) socket.pause();
       }
       if (Buffer.byteLength(pendingText, 'utf8') > MAX_IPC_LINE_BYTES) {
-        writeReply(createErrorResponse(null, ERROR_CODES.MESSAGE_TOO_LARGE, 'IPC line exceeds max byte limit'));
+        socket.write(`${JSON.stringify(createErrorResponse(null, ERROR_CODES.MESSAGE_TOO_LARGE, 'IPC line exceeds max byte limit'))}\n`);
         pendingText = '';
         socket.destroy();
         return;
@@ -170,6 +203,7 @@ export async function startIpcDaemon(runtime, options = {}) {
 
     const cleanup = () => {
       closed = true;
+      waitingDrain = false;
       socket.off('data', onData);
       pendingText = '';
       queue.length = 0;
@@ -182,16 +216,80 @@ export async function startIpcDaemon(runtime, options = {}) {
     socket.once('error', cleanup);
   });
 
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(endpoint, () => {
-      server.off('error', reject);
-      if (process.platform !== 'win32') {
-        try { chmodSync(endpoint, 0o600); } catch {}
+  if (process.platform !== 'win32') {
+    const dir = path.dirname(endpoint);
+    // For custom endpoints, NEVER chmod a pre-existing shared dir; require it already be owner-private 0o700
+    // (or create it fresh as 0o700 when it does not yet exist).
+    ensureOwnerPrivateDir(dir, !isCustomEndpoint || !existsSync(dir));
+
+    // Serialize stale-socket probe/unlink + listen using an exclusive lock file inside the owner-private dir
+    const lockPath = `${endpoint}.bindlock`;
+    let lockFd = null;
+    try {
+      lockFd = openSync(lockPath, 'wx', 0o600);
+    } catch (lockErr) {
+      const err = new Error(`Concurrent IPC daemon bind already in progress for ${endpoint}: ${lockErr.message}`);
+      err.code = 'EADDRINUSE';
+      throw err;
+    }
+
+    try {
+      if (existsSync(endpoint)) {
+        const stat = lstatSync(endpoint);
+        if (!stat.isSocket()) {
+          throw new Error(`Refusing to remove non-socket path at IPC endpoint: ${endpoint}`);
+        }
+        if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+          throw new Error(`Refusing to touch IPC socket owned by another UID: ${endpoint}`);
+        }
+        const status = await probeUnixSocketStatus(endpoint);
+        if (status !== 'stale') {
+          const err = new Error(
+            status === 'live'
+              ? `IPC endpoint is already occupied by a live daemon: ${endpoint}`
+              : `Refusing to unlink IPC socket with ambiguous probe status: ${endpoint}`,
+          );
+          err.code = 'EADDRINUSE';
+          throw err;
+        }
+        rmSync(endpoint, { force: true });
       }
-      resolve();
+
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(endpoint, () => {
+          server.off('error', reject);
+          resolve();
+        });
+      });
+
+      // Strictly secure Unix socket permissions — fail startup if chmod or verification fails
+      try {
+        chmodSync(endpoint, 0o600);
+        const sockStat = lstatSync(endpoint);
+        if ((sockStat.mode & 0o077) !== 0) {
+          throw new Error(`Socket permissions remained unsafe (${(sockStat.mode & 0o777).toString(8)})`);
+        }
+      } catch (secErr) {
+        await new Promise((r) => server.close(() => r()));
+        try { rmSync(endpoint, { force: true }); } catch {}
+        throw new Error(`Failed to enforce 0600 permissions on IPC socket ${endpoint}: ${secErr.message}`);
+      }
+    } finally {
+      if (lockFd !== null) {
+        try { closeSync(lockFd); } catch {}
+      }
+      try { rmSync(lockPath, { force: true }); } catch {}
+    }
+  } else {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(endpoint, () => {
+        server.off('error', reject);
+        resolve();
+      });
     });
-  });
+  }
 
   return {
     endpoint,
