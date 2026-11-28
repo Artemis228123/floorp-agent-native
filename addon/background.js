@@ -301,9 +301,24 @@ function tryFinalizeRequest(rec) {
   }
   releaseInflightCapture(rec);
 
-  // Only treat capturedBytes as exact total size when StreamFilter reached clean onstop without truncation/error/timeout!
-  const captureIncomplete = Boolean(rec.filterErrored || rec.filterTimedOut);
-  const exactSizeKnown = Boolean(rec.filterAttached && rec.filterCompletedCleanly && !rec.bodyTruncated && !captureIncomplete);
+  // Only treat capturedBytes as exact total size when StreamFilter reached clean onstop without truncation/error/timeout/skip!
+  const captureIncomplete = Boolean(
+    rec.filterErrored
+    || rec.filterTimedOut
+    || rec.filterAttachFailed
+    || rec.filterSkipped
+    || !rec.filterAttached
+    || !rec.filterCompletedCleanly
+    || rec.bodyTruncated,
+  );
+  const exactSizeKnown = Boolean(
+    rec.filterAttached
+    && rec.filterCompletedCleanly
+    && !rec.bodyTruncated
+    && !rec.filterErrored
+    && !rec.filterTimedOut
+    && !rec.filterAttachFailed,
+  );
   const knownTotalSize = exactSizeKnown
     ? capturedBytes
     : (rec.contentLengthHeader !== null ? rec.contentLengthHeader : -1);
@@ -386,6 +401,8 @@ browser.webRequest.onBeforeRequest.addListener(
       bodyOriginalBytes: 0,
       bodyTruncated: false,
       filterAttached: false,
+      filterSkipped: false,
+      filterAttachFailed: false,
       filterCompletedCleanly: false,
       filterErrored: false,
       filterTimedOut: false,
@@ -430,14 +447,20 @@ browser.webRequest.onHeadersReceived.addListener(
     const headers = details.responseHeaders ?? [];
     const ct = headers.find(h => h.name.toLowerCase() === 'content-type')?.value ?? '';
     const clRaw = headers.find(h => h.name.toLowerCase() === 'content-length')?.value;
-    if (clRaw !== undefined) {
-      const parsedCl = Number(clRaw);
-      if (Number.isFinite(parsedCl) && parsedCl >= 0) rec.contentLengthHeader = Math.trunc(parsedCl);
+    if (typeof clRaw === 'string') {
+      const trimmedCl = clRaw.trim();
+      if (/^\d+$/.test(trimmedCl)) {
+        const parsedCl = Number(trimmedCl);
+        if (Number.isSafeInteger(parsedCl) && parsedCl >= 0) {
+          rec.contentLengthHeader = parsedCl;
+        }
+      }
     }
     rec.mimeType = ct;
-    if (!harState.captureBodies || !TEXTUAL_MIME_RE.test(ct)) return;
-    if (harState.inflightCaptureBytes >= GLOBAL_INFLIGHT_CAPTURE_CAP) return;
-    if (typeof browser.webRequest.filterResponseData !== 'function' || !/^https?:/i.test(details.url)) return;
+    if (!harState.captureBodies || !TEXTUAL_MIME_RE.test(ct) || harState.inflightCaptureBytes >= GLOBAL_INFLIGHT_CAPTURE_CAP || typeof browser.webRequest.filterResponseData !== 'function' || !/^https?:/i.test(details.url)) {
+      rec.filterSkipped = true;
+      return;
+    }
 
     try {
       const filter = browser.webRequest.filterResponseData(details.requestId);
@@ -487,6 +510,7 @@ browser.webRequest.onHeadersReceived.addListener(
         tryFinalizeRequest(rec);
       };
     } catch {
+      rec.filterAttachFailed = true;
       rec.filterDone = true;
     }
   },
@@ -901,7 +925,7 @@ async function handleRpc(req) {
         const fixedMarker = (entry) => ({
           startedDateTime: String(entry.startedDateTime ?? '').slice(0, 32),
           time: Number.isFinite(entry.time) ? entry.time : 0,
-          _tabId: entry._tabId ?? null,
+          _tabId: Number.isInteger(entry._tabId) && entry._tabId >= 0 ? entry._tabId : null,
           _cookieStoreId: String(entry._cookieStoreId ?? 'firefox-default').slice(0, 64),
           _truncatedForTransport: true,
           _omittedForTransport: true,
@@ -911,7 +935,10 @@ async function handleRpc(req) {
           timings: { send: 0, wait: 0, receive: 0 },
         });
 
+        // O(N) linear byte accounting: measure envelope overhead ONCE with worst-case widths
+        const envelopeBaseBytes = utf8Len(buildEnv([], matched.length, maxBytes));
         const pageEntries = [];
+        let runningBytes = envelopeBaseBytes;
         let idx = cursor;
         for (; idx < matched.length; idx++) {
           const item = matched[idx];
@@ -922,10 +949,10 @@ async function handleRpc(req) {
                 request: { ...item.entry.request, cookies: [], headers: scrubHeaders(item.entry.request.headers) },
                 response: { ...item.entry.response, cookies: [], headers: scrubHeaders(item.entry.response.headers) },
               };
-          const fullBytes = utf8Len(buildEnv([...pageEntries, out], idx + 1, maxBytes));
-          if (pageEntries.length > 0 && fullBytes > maxBytes) break;
-          // Budget the COMPLETE serialized page for the first entry too; fall back to fixed-size marker if needed!
-          if (pageEntries.length === 0 && fullBytes > maxBytes) {
+          const sep = pageEntries.length > 0 ? 1 : 0;
+          let entryBytes = utf8Len(out);
+          if (pageEntries.length > 0 && runningBytes + sep + entryBytes > maxBytes) break;
+          if (pageEntries.length === 0 && runningBytes + entryBytes > maxBytes) {
             const trimmed = {
               ...out,
               request: { ...out.request, url: String(out.request?.url ?? '').slice(0, 256) },
@@ -938,24 +965,38 @@ async function handleRpc(req) {
                 },
               },
             };
-            const baseBytes = utf8Len(buildEnv([trimmed], idx + 1, maxBytes));
-            const room = maxBytes - baseBytes - 32;
+            const trimBaseBytes = utf8Len(trimmed);
+            const room = maxBytes - runningBytes - trimBaseBytes - 32;
             if (room > 64 && out.response?.content?.text) {
               trimmed.response.content.text = truncateUtf8Safe(out.response.content.text, room);
-              if (utf8Len(buildEnv([trimmed], idx + 1, maxBytes)) > maxBytes) {
+              if (runningBytes + utf8Len(trimmed) > maxBytes) {
                 delete trimmed.response.content.text;
                 trimmed.response.content._omittedForTransport = true;
               }
             } else {
               trimmed.response.content._omittedForTransport = true;
             }
-            out = utf8Len(buildEnv([trimmed], idx + 1, maxBytes)) <= maxBytes ? trimmed : fixedMarker(out);
+            const finalTrimBytes = utf8Len(trimmed);
+            if (runningBytes + finalTrimBytes <= maxBytes) {
+              out = trimmed;
+              entryBytes = finalTrimBytes;
+            } else {
+              out = fixedMarker(out);
+              entryBytes = utf8Len(out);
+              if (runningBytes + entryBytes > maxBytes) {
+                throw new RangeError(`HAR maxBytes (${maxBytes}) is too small for minimal truncation envelope (${runningBytes + entryBytes} bytes)`);
+              }
+            }
           }
           pageEntries.push(out);
+          runningBytes += sep + entryBytes;
         }
         result = buildEnv(pageEntries, idx, 0);
-        result.pagination.pageBytes = utf8Len(result);
-        result.pagination.pageBytes = utf8Len(result); // Converges exact digit width
+        for (let pass = 0; pass < 4; pass++) {
+          const measured = utf8Len(result);
+          if (result.pagination.pageBytes === measured) break;
+          result.pagination.pageBytes = measured;
+        }
         break;
       }
       case 'har.clear': {

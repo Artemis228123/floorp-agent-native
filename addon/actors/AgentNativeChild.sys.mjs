@@ -63,25 +63,50 @@ function estimateTokensCompact(text) {
 }
 
 /**
- * Bounded incremental text collector using SHOW_TEXT TreeWalker:
- * NEVER materializes an element's entire `.textContent` subtree string, and strictly
- * enforces BOTH a shared descendant visit budget and a per-node character cap.
+ * Bounded single-node iterative DOM text collector:
+ *  - Charges EVERY visited node (elements, comments, text nodes) against `visitBudget`
+ *    so text-free subtrees can NEVER bypass the node scan ceiling.
+ *  - Reads ONLY the remaining character allowance via `Text.substringData(0, take)`
+ *    (NEVER accesses `.textContent` or full `.nodeValue` on huge text nodes!).
  */
-function collectBoundedText(doc, rootEl, maxChars, visitBudget) {
+function readBoundedTextSlice(textNode, maxTake) {
+  if (!textNode || maxTake <= 0) return '';
+  const len = typeof textNode.length === 'number' ? textNode.length : 0;
+  const take = Math.min(maxTake, len);
+  if (take <= 0) return '';
+  if (typeof textNode.substringData === 'function') {
+    return textNode.substringData(0, take);
+  }
+  return '';
+}
+
+function collectBoundedText(rootEl, maxChars, visitBudget) {
   if (!rootEl || maxChars <= 0 || visitBudget.remaining <= 0) return '';
-  if (typeof doc.createTreeWalker !== 'function') return '';
-  const tw = doc.createTreeWalker(rootEl, 4 /* NodeFilter.SHOW_TEXT */);
   const parts = [];
   let collected = 0;
-  let tn;
-  while (collected < maxChars && visitBudget.remaining > 0 && (tn = tw.nextNode())) {
+  const stack = [];
+  if (rootEl.firstChild) stack.push(rootEl.firstChild);
+
+  while (stack.length > 0 && collected < maxChars && visitBudget.remaining > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
     visitBudget.remaining--;
-    const val = tn.nodeValue;
-    if (!val) continue;
-    const room = maxChars - collected;
-    const piece = val.length <= room ? val : val.slice(0, room);
-    parts.push(piece);
-    collected += piece.length;
+
+    // Push next sibling first so firstChild is processed in document order (LIFO)
+    if (cur.nextSibling) stack.push(cur.nextSibling);
+
+    if (cur.nodeType === 3) {
+      const piece = readBoundedTextSlice(cur, maxChars - collected);
+      if (piece) {
+        parts.push(piece);
+        collected += piece.length;
+      }
+    } else if (cur.nodeType === 1) {
+      const tag = cur.tagName?.toLowerCase() ?? '';
+      if (!SKIP_READ_TAGS.has(tag) && cur.firstChild) {
+        stack.push(cur.firstChild);
+      }
+    }
   }
   return parts.join('').replace(/\s+/g, ' ').trim();
 }
@@ -139,7 +164,7 @@ export class AgentNativeChild extends JSWindowActorChild {
         budget.remaining--;
         const tag = el.tagName?.toLowerCase();
         if (tag === 'h1' || tag === 'h2') {
-          const txt = collectBoundedText(doc, el, 200, budget);
+          const txt = collectBoundedText(el, 200, budget);
           if (txt) headingParts.push(txt);
         }
       }
@@ -188,7 +213,11 @@ export class AgentNativeChild extends JSWindowActorChild {
         return;
       }
       if (node.nodeType === 3) {
-        push(node.nodeValue ?? '');
+        const room = cap - used;
+        const len = typeof node.length === 'number' ? node.length : 0;
+        const piece = readBoundedTextSlice(node, room);
+        push(piece);
+        if (len > room) truncated = true;
         return;
       }
       if (node.nodeType !== 1) return;
@@ -268,7 +297,7 @@ export class AgentNativeChild extends JSWindowActorChild {
       visited++;
       const tag = node.tagName.toLowerCase();
       if (/^h[1-6]$/.test(tag)) {
-        const txt = collectBoundedText(doc, node, 512, visitBudget);
+        const txt = collectBoundedText(node, 512, visitBudget);
         traversedTextChars += txt.length;
         if (txt) pushBlock(`${'#'.repeat(Number(tag[1]))} ${txt}`);
       } else if (tag === 'tr') {
@@ -276,7 +305,7 @@ export class AgentNativeChild extends JSWindowActorChild {
         for (let cell = node.firstElementChild; cell && cells.length < 24 && visitBudget.remaining > 0; cell = cell.nextElementSibling) {
           visitBudget.remaining--;
           if (cell.tagName && /^(?:th|td)$/i.test(cell.tagName)) {
-            cells.push(collectBoundedText(doc, cell, 256, visitBudget));
+            cells.push(collectBoundedText(cell, 256, visitBudget));
           }
         }
         const row = cells.join(' | ');
@@ -290,7 +319,7 @@ export class AgentNativeChild extends JSWindowActorChild {
           links.push(`[${idx}] ${href}`);
         }
       } else if (tag === 'p' || tag === 'li' || tag === 'pre') {
-        const txt = collectBoundedText(doc, node, 4096, visitBudget);
+        const txt = collectBoundedText(node, 4096, visitBudget);
         traversedTextChars += txt.length;
         if (txt) pushBlock(tag === 'li' ? `- ${txt}` : tag === 'pre' ? `\`\`\`\n${txt}\n\`\`\`` : txt);
       }

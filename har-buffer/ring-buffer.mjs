@@ -90,11 +90,15 @@ export class BoundedHarRingBuffer {
       ? truncateUtf8Safe(raw.responseBody ?? '', this.#maxBodyBytesPerEntry)
       : { text: '', truncated: Boolean(raw.responseBody), originalBytes: byteLengthOf(raw.responseBody ?? '') };
 
+    const safeTabId = Number.isInteger(raw.tabId) && raw.tabId >= 0 && raw.tabId <= Number.MAX_SAFE_INTEGER
+      ? raw.tabId
+      : null;
+
     const entry = {
       startedDateTime,
       time: durationMs,
-      _tabId: raw.tabId ?? null,
-      _cookieStoreId: raw.cookieStoreId ?? 'firefox-default',
+      _tabId: safeTabId,
+      _cookieStoreId: String(raw.cookieStoreId ?? 'firefox-default').slice(0, 64),
       request: {
         method: String(raw.method ?? 'GET').toUpperCase(),
         url: String(raw.url ?? ''),
@@ -212,7 +216,7 @@ export class BoundedHarRingBuffer {
     const fixedTruncationMarker = (entry) => ({
       startedDateTime: String(entry.startedDateTime ?? '').slice(0, 32),
       time: Number.isFinite(entry.time) ? entry.time : 0,
-      _tabId: entry._tabId ?? null,
+      _tabId: Number.isInteger(entry._tabId) && entry._tabId >= 0 ? entry._tabId : null,
       _cookieStoreId: String(entry._cookieStoreId ?? 'firefox-default').slice(0, 64),
       _truncatedForTransport: true,
       _omittedForTransport: true,
@@ -246,7 +250,10 @@ export class BoundedHarRingBuffer {
       timings: { send: 0, wait: 0, receive: 0 },
     });
 
+    // O(N) linear byte accounting: measure envelope overhead ONCE with worst-case integer widths
+    const envelopeBaseBytes = byteLengthOf(buildEnvelope([], matching.length, maxBytes));
     const pageEntries = [];
+    let runningBytes = envelopeBaseBytes;
     let idx = cursor;
     for (; idx < matching.length; idx++) {
       const item = matching[idx];
@@ -258,13 +265,13 @@ export class BoundedHarRingBuffer {
             response: { ...item.entry.response, cookies: [], headers: scrubHeadersForAudit(item.entry.response.headers) },
           };
 
-      const candidate = [...pageEntries, outEntry];
-      let fullBytes = byteLengthOf(buildEnvelope(candidate, idx + 1, maxBytes));
-      if (pageEntries.length > 0 && fullBytes > maxBytes) {
+      const sep = pageEntries.length > 0 ? 1 : 0; // JSON array comma separator
+      let entryBytes = byteLengthOf(outEntry);
+      if (pageEntries.length > 0 && runningBytes + sep + entryBytes > maxBytes) {
         break;
       }
-      if (pageEntries.length === 0 && fullBytes > maxBytes) {
-        // Attempt bounded body + metadata trim first, measuring the COMPLETE serialized page
+      if (pageEntries.length === 0 && runningBytes + entryBytes > maxBytes) {
+        // Attempt bounded body + metadata trim first (single O(1) measurement)
         const trimmed = {
           ...outEntry,
           request: {
@@ -281,30 +288,40 @@ export class BoundedHarRingBuffer {
             },
           },
         };
-        const baseFullBytes = byteLengthOf(buildEnvelope([trimmed], idx + 1, maxBytes));
-        const bodyRoom = maxBytes - baseFullBytes - 32;
+        const trimmedBaseBytes = byteLengthOf(trimmed);
+        const bodyRoom = maxBytes - runningBytes - trimmedBaseBytes - 32;
         if (bodyRoom > 64 && outEntry.response?.content?.text) {
           trimmed.response.content.text = truncateUtf8Safe(outEntry.response.content.text, bodyRoom).text;
-          if (byteLengthOf(buildEnvelope([trimmed], idx + 1, maxBytes)) > maxBytes) {
+          if (runningBytes + byteLengthOf(trimmed) > maxBytes) {
             delete trimmed.response.content.text;
             trimmed.response.content._omittedForTransport = true;
           }
         } else {
           trimmed.response.content._omittedForTransport = true;
         }
-        outEntry = trimmed;
-        fullBytes = byteLengthOf(buildEnvelope([outEntry], idx + 1, maxBytes));
-        // If headers/JSON escaping/unbounded fields STILL exceed maxBytes, emit fixed-size marker!
-        if (fullBytes > maxBytes) {
+        const finalTrimBytes = byteLengthOf(trimmed);
+        if (runningBytes + finalTrimBytes <= maxBytes) {
+          outEntry = trimmed;
+          entryBytes = finalTrimBytes;
+        } else {
           outEntry = fixedTruncationMarker(outEntry);
+          entryBytes = byteLengthOf(outEntry);
+          if (runningBytes + entryBytes > maxBytes) {
+            throw new RangeError(`HAR maxBytes (${maxBytes}) is too small for minimal truncation envelope (${runningBytes + entryBytes} bytes)`);
+          }
         }
       }
       pageEntries.push(outEntry);
+      runningBytes += sep + entryBytes;
     }
 
     const result = buildEnvelope(pageEntries, idx, 0);
-    result.pagination.pageBytes = byteLengthOf(result);
-    result.pagination.pageBytes = byteLengthOf(result); // Converges exact digit width
+    // Iterate until pageBytes converges exactly (handles any decimal digit-width crossing like 999 -> 1002)
+    for (let pass = 0; pass < 4; pass++) {
+      const measured = byteLengthOf(result);
+      if (result.pagination.pageBytes === measured) break;
+      result.pagination.pageBytes = measured;
+    }
     return result;
   }
 

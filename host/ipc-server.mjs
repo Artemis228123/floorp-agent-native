@@ -21,6 +21,7 @@ import {
   mkdirSync,
   openSync,
   rmSync,
+  statSync,
 } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -35,19 +36,39 @@ function safeTokenEquals(expected, actual) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function ensureOwnerPrivateDir(dir, allowCreateFinal) {
-  // Verify immediate parent is not a symlink and cannot be arbitrarily replaced by non-owners
-  const parentDir = path.dirname(dir);
-  if (parentDir && parentDir !== dir && existsSync(parentDir)) {
-    const pStat = lstatSync(parentDir);
-    if (pStat.isSymbolicLink() || !pStat.isDirectory()) {
-      throw new Error(`IPC parent directory must be a real directory (not symlink): ${parentDir}`);
+function verifySafeAncestorChain(dir) {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  let cur = path.dirname(path.resolve(dir));
+  const seen = new Set();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    if (existsSync(cur)) {
+      const aLstat = lstatSync(cur);
+      if (aLstat.isSymbolicLink() && uid !== null && aLstat.uid !== 0) {
+        throw new Error(`IPC ancestor path is an untrusted symlink: ${cur}`);
+      }
+      const aStat = statSync(cur);
+      if (!aStat.isDirectory()) {
+        throw new Error(`IPC ancestor is not a directory: ${cur}`);
+      }
+      if (uid !== null && aStat.uid !== 0 && aStat.uid !== uid) {
+        throw new Error(`IPC ancestor directory is owned by another untrusted UID (${aStat.uid}): ${cur}`);
+      }
+      // Reject ANY group-writable (0o020) OR world-writable (0o002) ancestor unless sticky bit (0o1000) protects entries!
+      const sticky = (aStat.mode & 0o1000) !== 0;
+      const groupOrWorldWritable = (aStat.mode & 0o022) !== 0;
+      if (groupOrWorldWritable && !sticky) {
+        throw new Error(`IPC ancestor directory is group/world-writable without sticky bit (${(aStat.mode & 0o7777).toString(8)}): ${cur}`);
+      }
     }
-    const worldWritableNoSticky = (pStat.mode & 0o002) !== 0 && (pStat.mode & 0o1000) === 0;
-    if (worldWritableNoSticky) {
-      throw new Error(`IPC parent directory is world-writable without sticky bit: ${parentDir}`);
-    }
+    const next = path.dirname(cur);
+    if (next === cur) break;
+    cur = next;
   }
+}
+
+function ensureOwnerPrivateDir(dir, allowCreateFinal) {
+  verifySafeAncestorChain(dir);
 
   // Create only the final directory with mode 0o700; NEVER chmod by pathname on existing directories!
   if (allowCreateFinal) {
@@ -65,8 +86,8 @@ function ensureOwnerPrivateDir(dir, allowCreateFinal) {
   if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
     throw new Error(`IPC socket parent directory is owned by another UID: ${dir}`);
   }
-  if ((stat.mode & 0o077) !== 0) {
-    throw new Error(`IPC socket parent directory has unsafe group/other permissions (${(stat.mode & 0o777).toString(8)}); require 0700: ${dir}`);
+  if ((stat.mode & 0o777) !== 0o700) {
+    throw new Error(`IPC socket parent directory must have exact mode 0700 (got ${(stat.mode & 0o777).toString(8)}): ${dir}`);
   }
 }
 

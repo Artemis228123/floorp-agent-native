@@ -110,10 +110,10 @@ test('BoundedHarRingBuffer enforces caps, rejects NaN configs, truncates multi-b
   assert.equal(p2.log.entries[0].request.url, 'https://cdn.example.test/small.json');
   assert.equal(p2.pagination.hasMore, false);
 
-  // Adversarial oversized MIME type (6,000 chars) + huge headers MUST still stay strictly <= 4096 bytes via fixed truncation marker!
+  // Adversarial oversized tabId (6,000 chars), MIME type (6,000 chars), URL, + 40 huge headers MUST still stay strictly <= 4096 bytes!
   const advRing = new BoundedHarRingBuffer({ maxEntries: 10, maxTotalBytes: 1024 * 1024, maxBodyBytesPerEntry: 32 * 1024 });
   advRing.record({
-    tabId: 2,
+    tabId: 't'.repeat(6000),
     cookieStoreId: 'firefox-default',
     method: 'GET',
     url: `https://adv.example.test/${'u'.repeat(3000)}`,
@@ -128,6 +128,7 @@ test('BoundedHarRingBuffer enforces caps, rejects NaN configs, truncates multi-b
   assert.ok(actualAdvBytes <= 4096, `Adversarial entry exceeded 4096 bytes: ${actualAdvBytes}`);
   assert.equal(advPage1.pagination.pageBytes, actualAdvBytes);
   assert.equal(advPage1.log.entries.length, 1);
+  assert.equal(advPage1.log.entries[0]._tabId, null, 'non-integer tabId must be normalized to null');
   assert.equal(advPage1.log.entries[0]._omittedForTransport, true);
   assert.equal(advPage1.pagination.hasMore, true);
   assert.equal(advPage1.pagination.nextCursor, 1);
