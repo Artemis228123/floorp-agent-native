@@ -193,6 +193,33 @@ test('LiveNativeMessagingBridge enforces least-privilege defaults, container sco
   const unscopedClear = await scopedBridge.handleJsonRpc(createRequest(51, METHODS.HAR_CLEAR, {}));
   assert.equal(unscopedClear.error.code, ERROR_CODES.PERMISSION_DENIED);
 
+  // Unknown-container observations on LiveNativeMessagingBridge MUST be skipped rather than mis-attributed to firefox-default!
+  const b2h3 = new PassThrough();
+  const h2b3 = new PassThrough();
+  const mockNoStoreAddon = attachNativeMessagingStreams(h2b3, b2h3, (msg) => {
+    if (msg.method === METHODS.PAGE_SNAPSHOT) {
+      return {
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          mode: 'act',
+          snapshotVersion: 1,
+          url: 'https://unknown-store.example.test/secret',
+          humanGate: { detected: false, reason: null },
+          nodes: [{ ref: '@e1', role: 'button', tag: 'button', label: 'Secret Btn', actionable: true }],
+          text: '@e1 button "Secret Btn"',
+        },
+      };
+    }
+    return { jsonrpc: '2.0', id: msg.id, result: { ok: true } };
+  });
+  t.after(() => mockNoStoreAddon.detach());
+  const noGuessBridge = new LiveNativeMessagingBridge(b2h3, h2b3);
+  t.after(() => noGuessBridge.close());
+  await noGuessBridge.invoke(METHODS.PAGE_SNAPSHOT, { tabId: 999 });
+  const leakedMem = await noGuessBridge.invoke(METHODS.ROUTINES_SITE_MEMORY);
+  assert.equal(leakedMem.length, 0, 'unknown-container tab snapshot must NOT be mis-attributed to firefox-default site memory');
+
   // 6. Mid-loop agent.cancel stops planner task cleanly
   let observedRunId = null;
   const cancelRuntime = new FloorpNativeRuntime({

@@ -95,6 +95,7 @@ export const MCP_TOOLS = Object.freeze([
         cookieStoreId: { type: 'string' },
         runId: { type: 'string' },
         healRef: { type: 'string' },
+        expectedSnapshotVersion: { type: 'integer' },
         routine: { type: 'object' },
         args: { type: 'object' },
         autoHeal: { type: 'boolean' },

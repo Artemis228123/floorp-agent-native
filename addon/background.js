@@ -680,34 +680,41 @@ async function handleRpc(req) {
         await browser.tabs.remove(params.tabId);
         result = { closed: true, tabId: params.tabId };
         break;
-      case 'tabs.navigate':
+      case 'tabs.navigate': {
         tabSnapshots.delete(params.tabId);
-        await browser.tabs.update(params.tabId, { url: params.url });
+        const updatedTab = await browser.tabs.update(params.tabId, { url: params.url });
         tabLastActivity.set(params.tabId, Date.now());
-        result = { tabId: params.tabId, url: params.url };
+        result = { tabId: params.tabId, url: params.url, ...(updatedTab?.cookieStoreId ? { cookieStoreId: updatedTab.cookieStoreId } : {}) };
         break;
+      }
       case 'tabs.handoffHuman':
         result = await browser.agentNative.surfaceTabForHuman(params.tabId, params.reason);
         break;
       case 'page.read': {
+        const tabMeta = await browser.tabs.get(params.tabId).catch(() => null);
         if (params.passive) {
-          const tab = await browser.tabs.get(params.tabId).catch(() => null);
-          if (!tab || tab.discarded) {
-            result = { mode: 'read', tabId: params.tabId, unavailable: true, discarded: Boolean(tab?.discarded), markdown: '(Tab is discarded/hibernated)', savings: null };
+          if (!tabMeta || tabMeta.discarded) {
+            result = { mode: 'read', tabId: params.tabId, unavailable: true, discarded: Boolean(tabMeta?.discarded), markdown: '(Tab is discarded/hibernated)', savings: null };
             break;
           }
-          result = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Read', params);
+          const readRes = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Read', params);
+          result = { ...readRes, ...(tabMeta.cookieStoreId ? { cookieStoreId: tabMeta.cookieStoreId } : {}) };
           break;
         }
         tabLastActivity.set(params.tabId, Date.now());
-        result = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Read', params);
+        const readRes = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Read', params);
+        result = { ...readRes, ...(tabMeta?.cookieStoreId ? { cookieStoreId: tabMeta.cookieStoreId } : {}) };
         break;
       }
       case 'page.snapshot': {
         tabLastActivity.set(params.tabId, Date.now());
-        const snap = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Snapshot', params);
-        tabSnapshots.set(params.tabId, snap);
-        result = snap;
+        const [tabMeta, snap] = await Promise.all([
+          browser.tabs.get(params.tabId).catch(() => null),
+          browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Snapshot', params),
+        ]);
+        const enriched = { ...snap, ...(tabMeta?.cookieStoreId ? { cookieStoreId: tabMeta.cookieStoreId } : {}) };
+        tabSnapshots.set(params.tabId, enriched);
+        result = enriched;
         break;
       }
       case 'page.peekSnapshot': {
@@ -738,12 +745,15 @@ async function handleRpc(req) {
         break;
       case 'page.act': {
         tabLastActivity.set(params.tabId, Date.now());
-        const actRes = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Act', params);
+        const [tabMeta, actRes] = await Promise.all([
+          browser.tabs.get(params.tabId).catch(() => null),
+          browser.agentNative.queryTabActor(params.tabId, 'AgentNative:Act', params),
+        ]);
         if (actRes && actRes.ok === false) {
           const code = ACTION_ERROR_CODES[actRes.code] ?? -32603;
           return { jsonrpc: '2.0', id, error: { code, message: actRes.error ?? 'Action failed', data: { code: actRes.code } } };
         }
-        result = actRes;
+        result = { ...actRes, ...(tabMeta?.cookieStoreId ? { cookieStoreId: tabMeta.cookieStoreId } : {}) };
         break;
       }
       case 'page.waitFor': {

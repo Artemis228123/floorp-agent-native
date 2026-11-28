@@ -10,31 +10,13 @@
  *    so events from different tabs or containers can NEVER merge into one routine proposal.
  */
 
-import { clampFiniteInt } from '../protocol/schema.mjs';
-import { createSemanticAnchor, generalizeUrlPattern, normalizeText } from './anchor.mjs';
+import { clampFiniteInt, ERROR_CODES } from '../protocol/schema.mjs';
+import { createSemanticAnchor, generalizeUrlPattern, normalizeText, sanitizeUrlForStorage } from './anchor.mjs';
 import { NON_TEXT_CONTROL_KEYS } from './store.mjs';
 
 const MAX_PASSIVE_EVENTS = 400;
 const MAX_ACTIVE_RECORDING_STEPS = 50;
-const SENSITIVE_QUERY_PARAM_RE = /(?:^|[_-])(token|key|secret|password|passwd|auth|code|session|sig|signature|apikey|jwt)$/i;
-
-function scrubUrlQuery(rawUrl) {
-  if (!rawUrl) return '';
-  const str = String(rawUrl).slice(0, 512);
-  try {
-    const u = new URL(str);
-    let mutated = false;
-    for (const k of [...u.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_PARAM_RE.test(k)) {
-        u.searchParams.delete(k);
-        mutated = true;
-      }
-    }
-    return mutated ? u.toString().slice(0, 512) : str;
-  } catch {
-    return str;
-  }
-}
+const MAX_ACTIVE_RECORDINGS = 16;
 
 function signatureForEvent(ev) {
   const pat = ev.urlPattern || '';
@@ -65,7 +47,7 @@ export class RoutineTraceCompiler {
   #passiveHead = 0;
   #traceEpoch = 0;
   #suggestCache = null; // { key, epoch, result }
-  #activeRecording = null;
+  #activeRecordings = new Map(); // slotKey (`cookieStoreId` or '*') -> recording (bounded at 16)
   #nextRecordingIdx = 1;
 
   constructor(options = {}) {
@@ -73,52 +55,130 @@ export class RoutineTraceCompiler {
   }
 
   get isRecording() {
-    return Boolean(this.#activeRecording);
+    return this.#activeRecordings.size > 0;
   }
 
   startRecording(options = {}, allowedContainers = null) {
     const id = String(options.id ?? `rec-${this.#nextRecordingIdx++}`).replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64);
-    const allowedSet = Array.isArray(allowedContainers) ? new Set(allowedContainers) : null;
-    this.#activeRecording = {
+    let pinnedStoreId = options.cookieStoreId ? String(options.cookieStoreId).slice(0, 64) : null;
+
+    if (Array.isArray(allowedContainers)) {
+      if (!pinnedStoreId) {
+        if (allowedContainers.length === 1) {
+          pinnedStoreId = allowedContainers[0];
+        } else {
+          const err = new Error('Multi-container scoped sessions must specify an explicit cookieStoreId when starting a recording');
+          err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+          throw err;
+        }
+      }
+      if (!allowedContainers.includes(pinnedStoreId)) {
+        const err = new Error(`Recording container "${pinnedStoreId}" is outside session scope`);
+        err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+        throw err;
+      }
+    }
+
+    const slotKey = pinnedStoreId ?? '*';
+    if (!this.#activeRecordings.has(slotKey) && this.#activeRecordings.size >= MAX_ACTIVE_RECORDINGS) {
+      const err = new Error(`Active recording cap (${MAX_ACTIVE_RECORDINGS}) reached; stop an existing recording first`);
+      err.rpcCode = ERROR_CODES.MEMORY_LIMIT_EXCEEDED;
+      throw err;
+    }
+
+    const rec = {
+      slotKey,
       id,
       name: String(options.name ?? id).slice(0, 120),
       description: String(options.description ?? '').slice(0, 280),
       tabId: Number.isInteger(options.tabId) ? options.tabId : null,
-      cookieStoreId: options.cookieStoreId ? String(options.cookieStoreId).slice(0, 64) : null,
-      allowedContainers: allowedSet,
+      cookieStoreId: pinnedStoreId,
+      inferredStoreId: pinnedStoreId, // Pins unscoped recordings to one container on first event so steps never cross-blend
       startedAt: new Date().toISOString(),
       events: [],
     };
+    this.#activeRecordings.set(slotKey, rec);
     return {
       recording: true,
-      id: this.#activeRecording.id,
-      name: this.#activeRecording.name,
-      tabId: this.#activeRecording.tabId,
-      cookieStoreId: this.#activeRecording.cookieStoreId,
+      id: rec.id,
+      name: rec.name,
+      tabId: rec.tabId,
+      cookieStoreId: rec.cookieStoreId,
     };
   }
 
-  stopRecording(allowedContainers = null) {
-    if (!this.#activeRecording) {
-      return { recording: false, compiled: null, stepCount: 0 };
+  #resolveRecordingSlot(options = {}, allowedContainers = null) {
+    const allowedSet = Array.isArray(allowedContainers) ? new Set(allowedContainers) : null;
+    const requestedStore = options.cookieStoreId ? String(options.cookieStoreId).slice(0, 64) : null;
+    const requestedId = options.id ? String(options.id).slice(0, 64) : null;
+
+    if (requestedStore) {
+      if (allowedSet && !allowedSet.has(requestedStore)) {
+        const err = new Error(`Recording container "${requestedStore}" is outside session scope`);
+        err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+        throw err;
+      }
+      return this.#activeRecordings.get(requestedStore) ?? null;
     }
-    const rec = this.#activeRecording;
-    this.#activeRecording = null;
-    const allowedSet = Array.isArray(allowedContainers) ? new Set(allowedContainers) : rec.allowedContainers;
-    const filteredEvents = allowedSet
-      ? rec.events.filter(ev => allowedSet.has(ev.cookieStoreId))
-      : rec.events;
-    if (filteredEvents.length === 0) {
-      return { recording: false, compiled: null, stepCount: 0 };
+
+    if (requestedId) {
+      for (const rec of this.#activeRecordings.values()) {
+        if (rec.id === requestedId) {
+          if (allowedSet && (!rec.cookieStoreId || !allowedSet.has(rec.cookieStoreId))) {
+            const err = new Error(`Recording "${requestedId}" belongs to container "${rec.cookieStoreId ?? 'unscoped'}" outside session scope`);
+            err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+            throw err;
+          }
+          return rec;
+        }
+      }
+      return null;
     }
-    const effectiveStoreId = rec.cookieStoreId ?? filteredEvents[0]?.cookieStoreId ?? (allowedContainers?.[0] ?? null);
-    const compiled = this.compileEvents(filteredEvents, {
+
+    const visible = [...this.#activeRecordings.values()].filter(rec =>
+      !allowedSet || (Boolean(rec.cookieStoreId) && allowedSet.has(rec.cookieStoreId)),
+    );
+    if (visible.length === 0) return null;
+    if (visible.length > 1) {
+      const err = new Error('Multiple active recordings exist in scope; specify cookieStoreId or id to stop a specific recording');
+      err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+      throw err;
+    }
+    return visible[0];
+  }
+
+  /**
+   * Peek and compile the authorized recording BEFORE committing removal, allowing callers
+   * to authorize destination upsert before state is cleared.
+   */
+  previewStopRecording(options = {}, allowedContainers = null) {
+    const rec = this.#resolveRecordingSlot(options, allowedContainers);
+    if (!rec) {
+      return { slotKey: null, compiled: null, stepCount: 0 };
+    }
+    if (rec.events.length === 0) {
+      return { slotKey: rec.slotKey, compiled: null, stepCount: 0 };
+    }
+    const effectiveStoreId = rec.cookieStoreId ?? rec.inferredStoreId ?? rec.events[0]?.cookieStoreId ?? null;
+    const compiled = this.compileEvents(rec.events, {
       id: rec.id,
       name: rec.name,
-      description: rec.description || `Recorded ${filteredEvents.length}-step workflow`,
+      description: rec.description || `Recorded ${rec.events.length}-step workflow`,
       cookieStoreId: effectiveStoreId,
     });
-    return { recording: false, compiled, stepCount: compiled.steps.length };
+    return { slotKey: rec.slotKey, compiled, stepCount: compiled.steps.length };
+  }
+
+  commitStopRecording(slotKey) {
+    if (slotKey !== null && slotKey !== undefined) {
+      this.#activeRecordings.delete(slotKey);
+    }
+  }
+
+  stopRecording(options = {}, allowedContainers = null) {
+    const preview = this.previewStopRecording(options, allowedContainers);
+    this.commitStopRecording(preview.slotKey);
+    return { recording: false, compiled: preview.compiled, stepCount: preview.stepCount };
   }
 
   /**
@@ -143,11 +203,13 @@ export class RoutineTraceCompiler {
     const anchor = raw.node ? createSemanticAnchor(raw.node, raw.snapshot ?? null) : (raw.anchor ?? null);
     if (anchor && isPassword) anchor.isPassword = true;
 
-    const safeUrl = raw.url ? scrubUrlQuery(raw.url) : '';
+    const safeUrl = raw.url ? sanitizeUrlForStorage(raw.url) : '';
+    const storeId = raw.cookieStoreId ? String(raw.cookieStoreId).slice(0, 64) : null;
+    if (!storeId) return; // Never mis-attribute an unknown-container event to firefox-default!
     const ev = {
       ts: Date.now(),
       tabId: Number.isInteger(raw.tabId) ? raw.tabId : null,
-      cookieStoreId: raw.cookieStoreId ? String(raw.cookieStoreId).slice(0, 64) : 'firefox-default',
+      cookieStoreId: storeId,
       url: safeUrl,
       urlPattern: safeUrl ? generalizeUrlPattern(safeUrl) : '',
       kind: String(raw.kind),
@@ -171,13 +233,17 @@ export class RoutineTraceCompiler {
       }
     }
 
-    if (this.#activeRecording && this.#activeRecording.events.length < MAX_ACTIVE_RECORDING_STEPS) {
-      const matchesTab = this.#activeRecording.tabId === null || ev.tabId === this.#activeRecording.tabId;
-      const matchesStore = !this.#activeRecording.cookieStoreId || ev.cookieStoreId === this.#activeRecording.cookieStoreId;
-      const matchesScope = !this.#activeRecording.allowedContainers || this.#activeRecording.allowedContainers.has(ev.cookieStoreId);
-      if (matchesTab && matchesStore && matchesScope) {
-        this.#activeRecording.events.push(ev);
+    for (const rec of this.#activeRecordings.values()) {
+      if (rec.events.length >= MAX_ACTIVE_RECORDING_STEPS) continue;
+      if (rec.tabId !== null && ev.tabId !== rec.tabId) continue;
+      if (rec.cookieStoreId) {
+        if (ev.cookieStoreId !== rec.cookieStoreId) continue;
+      } else if (rec.inferredStoreId) {
+        if (ev.cookieStoreId !== rec.inferredStoreId) continue;
+      } else {
+        rec.inferredStoreId = ev.cookieStoreId;
       }
+      rec.events.push(ev);
     }
   }
 
@@ -362,11 +428,14 @@ export class RoutineTraceCompiler {
   }
 
   stats() {
+    let totalRecordingSteps = 0;
+    for (const rec of this.#activeRecordings.values()) totalRecordingSteps += rec.events.length;
     return {
       bufferedTraceEvents: this.#passiveEvents.length - this.#passiveHead,
       maxPassiveEvents: this.#maxPassiveEvents,
-      recordingActive: Boolean(this.#activeRecording),
-      recordingSteps: this.#activeRecording?.events.length ?? 0,
+      recordingActive: this.#activeRecordings.size > 0,
+      activeRecordings: this.#activeRecordings.size,
+      recordingSteps: totalRecordingSteps,
     };
   }
 }

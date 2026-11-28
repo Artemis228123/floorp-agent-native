@@ -113,13 +113,16 @@ export class RoutineEngine {
       }
 
       case METHODS.ROUTINES_RECORD_STOP: {
-        const res = this.#compiler.stopRecording(allowedContainers);
-        if (res.compiled && params.autoSave !== false) {
-          this.#assertUpsertAllowed(res.compiled, allowedContainers);
-          const saved = this.#store.save(res.compiled, { reason: 'recorded' });
-          return { ...res, saved };
+        // Preview & authorize BEFORE removing active recording state!
+        const preview = this.#compiler.previewStopRecording(params, allowedContainers);
+        if (preview.compiled && params.autoSave !== false) {
+          this.#assertUpsertAllowed(preview.compiled, allowedContainers);
+          const saved = this.#store.save(preview.compiled, { reason: 'recorded', allowedContainers });
+          this.#compiler.commitStopRecording(preview.slotKey);
+          return { recording: false, compiled: preview.compiled, stepCount: preview.stepCount, saved };
         }
-        return res;
+        this.#compiler.commitStopRecording(preview.slotKey);
+        return { recording: false, compiled: preview.compiled, stepCount: preview.stepCount };
       }
 
       case METHODS.ROUTINES_SUGGEST:
@@ -145,7 +148,7 @@ export class RoutineEngine {
       case METHODS.ROUTINES_SAVE: {
         const def = params.routine ?? params;
         this.#assertUpsertAllowed(def, allowedContainers);
-        return this.#store.save(def, { reason: params.reason ?? 'manual-save' });
+        return this.#store.save(def, { reason: params.reason ?? 'manual-save', allowedContainers });
       }
 
       case METHODS.ROUTINES_DELETE: {
@@ -168,6 +171,10 @@ export class RoutineEngine {
         const pausedInfo = this.#runner.getPausedInfo(params.runId);
         if (pausedInfo) {
           this.#assertContainerAllowed(pausedInfo.cookieStoreId, allowedContainers, `Paused routine "${pausedInfo.routineId}"`);
+          const liveRec = this.#store.get(pausedInfo.routineId);
+          if (liveRec) {
+            this.#assertContainerAllowed(liveRec.cookieStoreId, allowedContainers, `Live routine "${liveRec.id}"`);
+          }
         }
         return this.#runner.resume(params);
       }

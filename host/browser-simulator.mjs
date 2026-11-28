@@ -26,7 +26,7 @@ import {
 import { buildAriaSnapshot, EphemeralRefRegistry } from '../snapshot-engine/aria-tree.mjs';
 import { diffAriaSnapshots } from '../snapshot-engine/diff-engine.mjs';
 import { extractReadableMarkdown } from '../snapshot-engine/readability.mjs';
-import { createSemanticAnchor } from '../routines/anchor.mjs';
+import { createSemanticAnchor, extractOrigin, extractOriginPath } from '../routines/anchor.mjs';
 import { ROUTINE_METHODS, RoutineEngine } from '../routines/index.mjs';
 import { EmbeddedAgentRunner } from './agent-runner.mjs';
 
@@ -475,7 +475,7 @@ export class FloorpNativeRuntime {
           cookieStoreId: tab.cookieStoreId,
           url: tab.url,
         });
-        return { tabId: tab.tabId, url: tab.url, refEpoch: tab.refs.epoch };
+        return { tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, url: tab.url, refEpoch: tab.refs.epoch };
       }
 
       case METHODS.TABS_HANDOFF_HUMAN: {
@@ -526,7 +526,7 @@ export class FloorpNativeRuntime {
           cookieStoreId: tab.cookieStoreId,
           url: tab.url,
         });
-        return { tabId: tab.tabId, humanGate: ariaCheck.humanGate, ...result };
+        return { tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, humanGate: ariaCheck.humanGate, ...result };
       }
 
       case METHODS.PAGE_SNAPSHOT: {
@@ -552,7 +552,7 @@ export class FloorpNativeRuntime {
           humanGate: snap.humanGate,
           snapshot: snap,
         });
-        return { tabId: tab.tabId, ...snap };
+        return { tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, ...snap };
       }
 
       case METHODS.PAGE_PEEK_SNAPSHOT: {
@@ -629,6 +629,26 @@ export class FloorpNativeRuntime {
           throw err;
         }
         const node = resolved.target;
+        if (params.expectedOrigin && extractOrigin(tab.url) !== params.expectedOrigin) {
+          const err = new Error('Document origin changed before action execution');
+          err.rpcCode = ERROR_CODES.STALE_REF;
+          throw err;
+        }
+        if (params.expectedUrl) {
+          const expPath = extractOriginPath(params.expectedUrl);
+          const livePath = extractOriginPath(tab.url);
+          if (expPath && livePath !== expPath) {
+            const err = new Error('Same-document route changed before action execution');
+            err.rpcCode = ERROR_CODES.STALE_REF;
+            throw err;
+          }
+        }
+        const livePassword = Boolean(node.redacted || node.inputType === 'password');
+        if (params.expectedPassword !== undefined && livePassword !== Boolean(params.expectedPassword)) {
+          const err = new Error('Target control password state changed before action execution');
+          err.rpcCode = ERROR_CODES.STALE_REF;
+          throw err;
+        }
         if (node.obscuredBy) {
           const err = new Error(`Element ${node.ref} ("${node.label}") is obscured by "${node.obscuredBy}"`);
           err.rpcCode = ERROR_CODES.ELEMENT_OBSCURED;
@@ -651,15 +671,15 @@ export class FloorpNativeRuntime {
           snapshot: tab.lastSnapshot,
           ...extra,
         });
-        const isSensitive = Boolean(params._sensitiveStep || node.redacted || node.inputType === 'password');
+        const isSensitive = Boolean(params._sensitiveStep || params.expectedPassword || livePassword);
         if (action === 'fill') {
           if (isSensitive) {
             observeAct({ redacted: true });
-            return { ok: true, tabId: tab.tabId, ref: node.ref, action, redacted: true };
+            return { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, ref: node.ref, action, redacted: true };
           }
           node.value = String(params.value ?? '');
           observeAct({ value: node.value });
-          return { ok: true, tabId: tab.tabId, ref: node.ref, action, value: node.value };
+          return { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, ref: node.ref, action, value: node.value };
         }
         if (action === 'select') {
           if (isSensitive || (node.tag !== 'select' && node.role !== 'combobox' && node.role !== 'listbox')) {
@@ -669,23 +689,23 @@ export class FloorpNativeRuntime {
           }
           node.value = String(params.value ?? '');
           observeAct({ value: node.value });
-          return { ok: true, tabId: tab.tabId, ref: node.ref, action, value: node.value };
+          return { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, ref: node.ref, action, value: node.value };
         }
         if (action === 'check' || action === 'uncheck') {
           node.checked = action === 'check';
           observeAct();
-          return { ok: true, tabId: tab.tabId, ref: node.ref, action, checked: node.checked };
+          return { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, ref: node.ref, action, checked: node.checked };
         }
         if (action === 'pressKey') {
           const key = String(params.key ?? 'Enter');
           observeAct({ key, ...(isSensitive ? { redacted: true } : {}) });
           return isSensitive
-            ? { ok: true, tabId: tab.tabId, ref: node.ref, action, redacted: true }
-            : { ok: true, tabId: tab.tabId, ref: node.ref, action, key };
+            ? { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, ref: node.ref, action, redacted: true }
+            : { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, ref: node.ref, action, key };
         }
         if (action === 'click') {
           observeAct();
-          return { ok: true, tabId: tab.tabId, ref: node.ref, action, label: node.label };
+          return { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, ref: node.ref, action, label: node.label };
         }
         throw new Error(`Unsupported page.act action: ${action}`);
       }

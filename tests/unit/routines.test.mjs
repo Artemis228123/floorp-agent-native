@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -8,9 +8,12 @@ import { ALL_CAPABILITIES, createCapabilityPolicy } from '../../protocol/capabil
 import { ERROR_CODES, METHODS } from '../../protocol/schema.mjs';
 import {
   createSemanticAnchor,
+  extractOrigin,
   generalizeUrlPattern,
   matchUrlPattern,
   resolveSemanticAnchor,
+  sanitizeUrlForDiagnostics,
+  sanitizeUrlForStorage,
 } from '../../routines/anchor.mjs';
 import { BoundedSiteMemory } from '../../routines/site-memory.mjs';
 import { BoundedRoutineStore } from '../../routines/store.mjs';
@@ -487,5 +490,270 @@ test('Phase 3 security & reliability hardening: origin binding, Tier-2 validatio
     interSugs.some(s => s.proposedRoutine.steps.some(st => st.anchor?.label === 'Alpha') && s.proposedRoutine.steps.some(st => st.anchor?.label === 'Beta')),
     false,
     'interleaved tabs/containers must NEVER blend into one suggested routine',
+  );
+});
+
+test('Round 2 hardening: root-page matching, per-container recording & eviction isolation, incarnation pinning, strict disk integrity, action-time checks, and URL scrubbing', async (t) => {
+  const tmpDir = mkdtempSync(path.join(tmpdir(), 'floorp-routines-r2-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  // 1. Root-page URL pattern matches its own root URL AND wildcard origins are rejected!
+  assert.equal(generalizeUrlPattern('https://root.example.test/'), 'https://root.example.test/');
+  assert.equal(matchUrlPattern('https://root.example.test/', 'https://root.example.test/'), true);
+  assert.equal(matchUrlPattern('https://root.example.test', 'https://root.example.test/'), true);
+  assert.equal(extractOrigin('https://*'), '');
+  assert.equal(extractOrigin('https://*.example.test/path'), '');
+
+  // Shared URL sanitizer strips userinfo, OAuth fragments, and camelCase/snake_case credential query params
+  const scrubbed = sanitizeUrlForStorage('https://alice:hunter2@app.example.test/cb?accessToken=AAA&sessionId=BBB&view=list#access_token=CCC');
+  assert.equal(scrubbed, 'https://app.example.test/cb?view=list');
+  assert.equal(sanitizeUrlForDiagnostics('https://alice:hunter2@app.example.test/cb?view=list#frag'), 'https://app.example.test/cb');
+
+  // Record & replay on a root page ('https://root.example.test/') succeeds cleanly!
+  const rootRuntime = new FloorpNativeRuntime({ seedDemo: false });
+  const rootTab = await rootRuntime.invoke(METHODS.TABS_OPEN, {
+    url: 'https://root.example.test/',
+    cookieStoreId: 'firefox-container-1',
+    html: '<html><body><main><button aria-label="Open Dashboard">Open Dashboard</button></main></body></html>',
+  });
+  await rootRuntime.invoke(METHODS.ROUTINES_RECORD_START, { id: 'root-flow', tabId: rootTab.tabId, cookieStoreId: 'firefox-container-1' });
+  const rootSnap = await rootRuntime.invoke(METHODS.PAGE_SNAPSHOT, { tabId: rootTab.tabId });
+  await rootRuntime.invoke(METHODS.PAGE_ACT, { tabId: rootTab.tabId, ref: rootSnap.nodes[0].ref, action: 'click' });
+  const rootStopped = await rootRuntime.invoke(METHODS.ROUTINES_RECORD_STOP, { autoSave: true });
+  assert.equal(rootStopped.saved.urlPattern, 'https://root.example.test/');
+  const rootReplay = await rootRuntime.invoke(METHODS.ROUTINES_RUN, { routineId: 'root-flow', tabId: rootTab.tabId });
+  assert.equal(rootReplay.status, 'completed');
+
+  // 2. RoutineRunner does NOT double-count siteMemory visits or leak container-1 tab into firefox-default!
+  const unscopedRunRt = new FloorpNativeRuntime({ seedDemo: false });
+  const c1Tab = await unscopedRunRt.invoke(METHODS.TABS_OPEN, {
+    url: 'https://isolated.example.test/app',
+    cookieStoreId: 'firefox-container-1',
+    html: '<html><body><button aria-label="Ping">Ping</button></body></html>',
+  });
+  await unscopedRunRt.invoke(METHODS.ROUTINES_SAVE, {
+    id: 'unscoped-ping',
+    urlPattern: 'https://isolated.example.test/app',
+    cookieStoreId: null,
+    steps: [{ id: 's1', kind: 'act', action: 'click', anchor: { role: 'button', tag: 'button', label: 'Ping', labelTokens: ['ping'] } }],
+  });
+  await unscopedRunRt.invoke(METHODS.ROUTINES_RUN, { routineId: 'unscoped-ping', tabId: c1Tab.tabId });
+  const memEntries = await unscopedRunRt.invoke(METHODS.ROUTINES_SITE_MEMORY, { origin: 'isolated.example.test' });
+  assert.equal(memEntries.length, 1, 'unscoped routine running on container-1 tab must NOT create a duplicate firefox-default site-memory entry');
+  assert.equal(memEntries[0].cookieStoreId, 'firefox-container-1');
+  assert.equal(memEntries[0].visits, 1, 'PAGE_SNAPSHOT must record exactly 1 visit without double-counting');
+
+  // 3. Multi-container scoped session MUST specify explicit cookieStoreId on recordStart; per-container slots never clobber!
+  const multiScoped = new FloorpNativeRuntime({
+    seedDemo: false,
+    policy: createCapabilityPolicy(ALL_CAPABILITIES, { allowedContainerIds: ['firefox-container-1', 'firefox-container-2'] }),
+  });
+  await assert.rejects(
+    multiScoped.invoke(METHODS.ROUTINES_RECORD_START, { id: 'ambig-rec' }),
+    (err) => err.rpcCode === ERROR_CODES.INVALID_PARAMS,
+  );
+  // Start independent recordings in container-1 and container-2 -> stopping container-1 leaves container-2 intact!
+  await multiScoped.invoke(METHODS.ROUTINES_RECORD_START, { id: 'rec-c1', cookieStoreId: 'firefox-container-1' });
+  await multiScoped.invoke(METHODS.ROUTINES_RECORD_START, { id: 'rec-c2', cookieStoreId: 'firefox-container-2' });
+  const c2TabRec = await multiScoped.invoke(METHODS.TABS_OPEN, {
+    url: 'https://c2.example.test/home',
+    cookieStoreId: 'firefox-container-2',
+    html: '<html><body><button aria-label="C2 Go">C2 Go</button></body></html>',
+  });
+  const c2SnapRec = await multiScoped.invoke(METHODS.PAGE_SNAPSHOT, { tabId: c2TabRec.tabId });
+  await multiScoped.invoke(METHODS.PAGE_ACT, { tabId: c2TabRec.tabId, ref: c2SnapRec.nodes[0].ref, action: 'click' });
+  const stopC1 = await multiScoped.invoke(METHODS.ROUTINES_RECORD_STOP, { cookieStoreId: 'firefox-container-1', autoSave: false });
+  assert.equal(stopC1.stepCount, 0, 'container-1 recording must NEVER capture container-2 events');
+  const stopC2 = await multiScoped.invoke(METHODS.ROUTINES_RECORD_STOP, { cookieStoreId: 'firefox-container-2', autoSave: true });
+  assert.equal(stopC2.stepCount, 1);
+  assert.equal(stopC2.saved.cookieStoreId, 'firefox-container-2');
+
+  // 4. Scoped eviction refusal: container-2 CANNOT evict container-1 routines at store capacity!
+  const capRuntime = new FloorpNativeRuntime({
+    seedDemo: false,
+    maxRoutines: 4,
+  });
+  for (let i = 1; i <= 4; i++) {
+    await capRuntime.invoke(METHODS.ROUTINES_SAVE, {
+      id: `c1-r${i}`,
+      cookieStoreId: 'firefox-container-1',
+      steps: [{ id: 's1', kind: 'navigate', url: `https://c1.example.test/${i}` }],
+    });
+  }
+  const c2Store = new BoundedRoutineStore({ maxRoutines: 4 });
+  for (let i = 1; i <= 4; i++) {
+    c2Store.save({ id: `c1-r${i}`, cookieStoreId: 'firefox-container-1', steps: [{ id: 's1', kind: 'navigate', url: `https://c1.example.test/${i}` }] });
+  }
+  assert.throws(
+    () => c2Store.save(
+      { id: 'c2-new', cookieStoreId: 'firefox-container-2', steps: [{ id: 's1', kind: 'navigate', url: 'https://c2.example.test/' }] },
+      { allowedContainers: ['firefox-container-2'] },
+    ),
+    (err) => err.rpcCode === ERROR_CODES.MEMORY_LIMIT_EXCEEDED,
+    'scoped save at capacity must refuse to evict routines owned by another container',
+  );
+  assert.ok(c2Store.get('c1-r1'), 'container-1 routine must remain intact after rejected container-2 save');
+
+  // 5. Incarnation UUID prevents stale v1 checkpoint resume after delete + recreate of same routine ID!
+  const incRt = new FloorpNativeRuntime({ seedDemo: false });
+  await incRt.invoke(METHODS.ROUTINES_SAVE, {
+    id: 'inc-test',
+    urlPattern: 'https://inc.example.test/page',
+    steps: [{ id: 's1', kind: 'act', action: 'click', anchor: { role: 'button', tag: 'button', label: 'Original Button', labelTokens: ['original', 'button'] } }],
+  });
+  const incTab = await incRt.invoke(METHODS.TABS_OPEN, {
+    url: 'https://inc.example.test/page',
+    html: '<html><body><button aria-label="Totally Different">Totally Different</button></body></html>',
+  });
+  const incPaused = await incRt.invoke(METHODS.ROUTINES_RUN, { routineId: 'inc-test', tabId: incTab.tabId, pauseForHeal: true });
+  assert.equal(incPaused.status, 'awaiting_heal');
+  await incRt.invoke(METHODS.ROUTINES_DELETE, { routineId: 'inc-test' });
+  const recreated = await incRt.invoke(METHODS.ROUTINES_SAVE, {
+    id: 'inc-test',
+    urlPattern: 'https://inc.example.test/page',
+    steps: [{ id: 's1', kind: 'act', action: 'click', anchor: { role: 'button', tag: 'button', label: 'Replacement Button', labelTokens: ['replacement', 'button'] } }],
+  });
+  assert.equal(recreated.version, 1, 'recreated routine starts back at v1');
+  await assert.rejects(
+    incRt.invoke(METHODS.ROUTINES_RESUME, { runId: incPaused.runId, healRef: '@e1' }),
+    /new incarnation/i,
+    'paused v1 checkpoint must NEVER resume against a recreated v1 routine with a different incarnationId',
+  );
+
+  // 6. Interactive healRef snapshot binding rejects shifted DOM targets & mismatched expectedSnapshotVersion!
+  const shiftRt = new FloorpNativeRuntime({ seedDemo: false });
+  await shiftRt.invoke(METHODS.ROUTINES_SAVE, {
+    id: 'shift-test',
+    urlPattern: 'https://shift.example.test/app',
+    steps: [{ id: 's1', kind: 'act', action: 'click', anchor: { role: 'button', tag: 'button', label: 'Sync Data', labelTokens: ['sync', 'data'] } }],
+  });
+  const shiftTab = await shiftRt.invoke(METHODS.TABS_OPEN, {
+    url: 'https://shift.example.test/app',
+    html: '<html><body><button aria-label="Launch Worker">Launch Worker</button></body></html>',
+  });
+  const pShift = await shiftRt.invoke(METHODS.ROUTINES_RUN, { routineId: 'shift-test', tabId: shiftTab.tabId, pauseForHeal: true });
+  assert.equal(pShift.status, 'awaiting_heal');
+  // Mutate page so @e1 becomes a different button before resume!
+  await shiftRt.invoke(METHODS.TABS_NAVIGATE, {
+    tabId: shiftTab.tabId,
+    url: 'https://shift.example.test/app',
+    html: '<html><body><button aria-label="Different Button">Different Button</button><button aria-label="Launch Worker">Launch Worker</button></body></html>',
+  });
+  await assert.rejects(
+    shiftRt.invoke(METHODS.ROUTINES_RESUME, { runId: pShift.runId, healRef: '@e1' }),
+    (err) => err.rpcCode === ERROR_CODES.STALE_REF,
+    'interactive healRef must fail fast when DOM control at ref shifted between pause and resume',
+  );
+
+  // 7. Password steps require concrete origin at BOTH save time AND legacy replay time (no empty or wildcard origin)!
+  const secFile = path.join(tmpDir, 'legacy-secret.json');
+  assert.throws(
+    () => c2Store.save({
+      id: 'unbound-pw',
+      urlPattern: '',
+      steps: [{ id: 's1', kind: 'act', action: 'fill', valueParam: 'secret', anchor: { role: 'textbox', label: 'PW', isPassword: true } }],
+    }),
+    /concrete origin urlPattern/i,
+  );
+  assert.throws(
+    () => c2Store.save({
+      id: 'wildcard-pw',
+      urlPattern: 'https://*',
+      steps: [{ id: 's1', kind: 'act', action: 'fill', valueParam: 'secret', anchor: { role: 'textbox', label: 'PW', isPassword: true } }],
+    }),
+    /concrete origin urlPattern/i,
+  );
+  // Legacy on-disk routine lacking urlPattern MUST still be blocked at replay time!
+  writeFileSync(secFile, JSON.stringify({
+    version: '1.3.0',
+    generation: 1,
+    routines: [{
+      id: 'legacy-pw',
+      name: 'Legacy PW',
+      urlPattern: '',
+      cookieStoreId: 'firefox-container-1',
+      version: 1,
+      steps: [{ id: 's1', kind: 'act', action: 'fill', valueParam: 'secret', anchor: { role: 'textbox', tag: 'input', label: 'PW', labelTokens: ['pw'], inputType: 'password', isPassword: true } }],
+    }],
+  }), 'utf8');
+  const legacyRt = new FloorpNativeRuntime({ seedDemo: false, routinesFile: secFile });
+  const legacyTab = await legacyRt.invoke(METHODS.TABS_OPEN, {
+    url: 'https://any.example.test/login',
+    cookieStoreId: 'firefox-container-1',
+    html: '<html><body><input type="password" aria-label="PW"></body></html>',
+  });
+  await assert.rejects(
+    legacyRt.invoke(METHODS.ROUTINES_RUN, { routineId: 'legacy-pw', tabId: legacyTab.tabId, args: { secret: 'TOP-SECRET' } }),
+    /no bound origin urlPattern/i,
+  );
+
+  // 8. Strict disk integrity: corrupt or deleted-after-init file fails loudly; dryRunHeals writes NOTHING to disk!
+  const dryFile = path.join(tmpDir, 'dry.json');
+  const dryRt = new FloorpNativeRuntime({ seedDemo: false, routinesFile: dryFile });
+  await dryRt.invoke(METHODS.ROUTINES_SAVE, {
+    id: 'dry-routine',
+    urlPattern: 'https://ops.example.test/orders',
+    cookieStoreId: 'firefox-container-1',
+    steps: [{ id: 's1', kind: 'act', action: 'click', anchor: { role: 'button', tag: 'button', label: 'Replay selected', labelTokens: ['replay', 'selected'], headings: ['pending orders'] } }],
+  });
+  const beforeDisk = readFileSync(dryFile, 'utf8');
+  const dryTab = await dryRt.invoke(METHODS.TABS_OPEN, {
+    url: 'https://ops.example.test/orders',
+    cookieStoreId: 'firefox-container-1',
+    html: '<html><body><main><h1>Pending Orders</h1><button aria-label="Retry selected webhooks">Retry selected webhooks</button></main></body></html>',
+  });
+  const dryRes = await dryRt.invoke(METHODS.ROUTINES_RUN, { routineId: 'dry-routine', tabId: dryTab.tabId, dryRunHeals: true });
+  assert.equal(dryRes.status, 'completed');
+  assert.equal(readFileSync(dryFile, 'utf8'), beforeDisk, 'dryRunHeals: true must NOT write patches OR telemetry to disk');
+
+  // Corrupt disk file -> write MUST fail loudly (never silently overwrite) and roll back in-memory state!
+  writeFileSync(dryFile, '{corrupt-json', 'utf8');
+  await assert.rejects(
+    dryRt.invoke(METHODS.ROUTINES_SAVE, {
+      id: 'after-corrupt',
+      cookieStoreId: 'firefox-container-1',
+      steps: [{ id: 's1', kind: 'navigate', url: 'https://ops.example.test/orders' }],
+    }),
+    /unreadable or corrupt/i,
+  );
+  // Missing file after initialization -> write MUST fail loudly!
+  rmSync(dryFile, { force: true });
+  await assert.rejects(
+    dryRt.invoke(METHODS.ROUTINES_SAVE, {
+      id: 'after-delete',
+      cookieStoreId: 'firefox-container-1',
+      steps: [{ id: 's1', kind: 'navigate', url: 'https://ops.example.test/orders' }],
+    }),
+    /disappeared unexpectedly/i,
+  );
+
+  // 9. Action-time validation in page.act blocks origin or password state mismatch!
+  const actTab = await rootRuntime.invoke(METHODS.TABS_OPEN, {
+    url: 'https://safe.example.test/form',
+    cookieStoreId: 'firefox-container-1',
+    html: '<html><body><input type="text" aria-label="Note"></body></html>',
+  });
+  const actSnap = await rootRuntime.invoke(METHODS.PAGE_SNAPSHOT, { tabId: actTab.tabId });
+  await assert.rejects(
+    rootRuntime.invoke(METHODS.PAGE_ACT, {
+      tabId: actTab.tabId,
+      ref: actSnap.nodes[0].ref,
+      action: 'fill',
+      value: 'SECRET',
+      expectedVersion: actSnap.snapshotVersion,
+      expectedPassword: true,
+    }),
+    (err) => err.rpcCode === ERROR_CODES.STALE_REF && /password state changed/i.test(err.message),
+  );
+  await assert.rejects(
+    rootRuntime.invoke(METHODS.PAGE_ACT, {
+      tabId: actTab.tabId,
+      ref: actSnap.nodes[0].ref,
+      action: 'fill',
+      value: 'ok',
+      expectedVersion: actSnap.snapshotVersion,
+      expectedOrigin: 'https://other.example.test',
+    }),
+    (err) => err.rpcCode === ERROR_CODES.STALE_REF && /origin changed/i.test(err.message),
   );
 });

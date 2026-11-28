@@ -60,12 +60,13 @@ node bin/cli.mjs rpc page.waitFor '{"tabId":1,"role":"button","labelContains":"C
 node bin/cli.mjs rpc har.export '{"tabId":1,"scrubSecrets":true,"maxBytes":524288}'
 node bin/cli.mjs rpc tabs.handoffHuman '{"tabId":1,"reason":"Complete login"}'
 
-# Record, auto-mine, run (zero-LLM + self-heal), and resume compiled routines:
+# Record, auto-mine, run (zero-LLM + self-heal / dry-run), resume, and roll back compiled routines:
 node bin/cli.mjs rpc routines.recordStart '{"id":"ops-check","name":"Ops Check","tabId":1,"cookieStoreId":"firefox-container-1"}'
 node bin/cli.mjs rpc routines.recordStop '{"autoSave":true}'
 node bin/cli.mjs rpc routines.suggest '{"minOccurrences":2}'
-node bin/cli.mjs rpc routines.run '{"routineId":"replay-failed-webhooks","tabId":1,"args":{"status":"failed"},"pauseForHeal":true}'
-node bin/cli.mjs rpc routines.resume '{"runId":"rrun-...","healRef":"@e4"}'
+node bin/cli.mjs rpc routines.run '{"routineId":"replay-failed-webhooks","tabId":1,"args":{"status":"failed"},"dryRunHeals":true,"pauseForHeal":true}'
+node bin/cli.mjs rpc routines.resume '{"runId":"rrun-...","healRef":"@e4","expectedSnapshotVersion":2}'
+node bin/cli.mjs rpc routines.rollback '{"routineId":"replay-failed-webhooks","version":1}'
 ```
 
 ## Architecture
@@ -92,7 +93,7 @@ flowchart LR
 | `har.*` | `configure`, `export` (paginated), `clear`, `stats` | Enabled |
 | `agent.*` | `run`, `status`, `cancel` | Enabled |
 | `routines.*` | `recordStart`, `recordStop`, `suggest` (auto pattern miner), `list`, `get`, `save`, `delete`, `run` (zero-LLM + 3-tier self-heal), `resume`, `rollback`, `siteMemory` | Enabled (inherits container & action policy) |
-| `prefs.*` / `addons.*` / `cookies.*` | `prefs.get`/`list`/`snapshot` & `addons.list` read-only by default; `prefs.set`/`restore`, `addons.install`/`setEnabled`/`uninstall`, and `cookies.*` require explicit `--allow-privileged` | Least-privilege opt-in |
+| `prefs.*` / `addons.*` / `cookies.*` | `prefs.get`/`list`/`snapshot` & `addons.list` read-only by default; `prefs.set`/`restore`, `addons.install`/`setEnabled`/`uninstall`, and `cookies.list`/`set`/`remove`/`exportJar`/`importJar` require explicit `--allow-privileged` | Least-privilege opt-in |
 
 ## Compiled Routines & Self-Healing
 

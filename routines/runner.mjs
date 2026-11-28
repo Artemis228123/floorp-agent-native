@@ -18,9 +18,11 @@ import { randomUUID } from 'node:crypto';
 import { clampFiniteInt, ERROR_CODES, METHODS } from '../protocol/schema.mjs';
 import {
   createSemanticAnchor,
+  extractHrefPath,
   extractOrigin,
   matchUrlPattern,
   resolveSemanticAnchor,
+  sanitizeUrlForDiagnostics,
   validateHealedCandidate,
 } from './anchor.mjs';
 
@@ -31,7 +33,6 @@ export class RoutineRunner {
   #store;
   #dispatch;
   #healer;
-  #siteMemory;
   #maxPausedRuns;
   #pausedRuns = new Map(); // runId -> immutable pinned checkpoint
 
@@ -39,8 +40,7 @@ export class RoutineRunner {
     this.#store = store;
     this.#dispatch = dispatchFn;
     this.#healer = typeof options.healer === 'function' ? options.healer : null;
-    this.#siteMemory = options.siteMemory ?? null;
-    this.#maxPausedRuns = clampFiniteInt(options.maxPausedRuns, 32, 2, 128, 'maxPausedRuns');
+    this.#maxPausedRuns = clampFiniteInt(options.maxPausedRuns, 32, 2, 32, 'maxPausedRuns');
   }
 
   #pruneExpiredPaused() {
@@ -86,7 +86,7 @@ export class RoutineRunner {
     const runId = `rrun-${randomUUID()}`;
 
     let tabId = params.tabId;
-    let cookieStoreId = params.cookieStoreId ?? routine.cookieStoreId ?? 'firefox-default';
+    let cookieStoreId = params.cookieStoreId ?? routine.cookieStoreId ?? null;
     if (tabId === undefined || tabId === null) {
       const firstNav = routine.steps.find(s => s.kind === 'navigate');
       const opened = await this.#dispatch(METHODS.TABS_OPEN, {
@@ -101,6 +101,7 @@ export class RoutineRunner {
       runId,
       routine,
       expectedVersion: routine.version,
+      expectedIncarnationId: routine.incarnationId,
       tabId,
       cookieStoreId,
       startIndex: 0,
@@ -112,6 +113,9 @@ export class RoutineRunner {
       pendingPatches: [],
       llmHealCalls: 0,
       suppliedHealRef: null,
+      expectedSnapshotVersion: undefined,
+      pausedSnapshotVersion: null,
+      pausedNodesByRef: null,
     });
   }
 
@@ -126,16 +130,30 @@ export class RoutineRunner {
     }
     this.#pausedRuns.delete(runId);
 
-    // Pin integrity check: verify the live store still matches the exact pinned version!
+    // Pin integrity check: verify BOTH incarnationId AND exact version match the live store!
     const liveRoutine = this.#store.get(paused.routineId);
     if (!liveRoutine) {
       const err = new Error(`Routine "${paused.routineId}" was deleted while paused`);
       err.rpcCode = ERROR_CODES.ROUTINE_STEP_FAILED;
       throw err;
     }
+    if (paused.expectedIncarnationId && liveRoutine.incarnationId !== paused.expectedIncarnationId) {
+      const err = new Error(`Routine "${paused.routineId}" was replaced by a new incarnation while paused; restart run instead of resuming stale checkpoint`);
+      err.rpcCode = ERROR_CODES.ROUTINE_STEP_FAILED;
+      throw err;
+    }
     if (liveRoutine.version !== paused.expectedVersion) {
       const err = new Error(`Routine "${paused.routineId}" was modified while paused (pinned v${paused.expectedVersion}, live v${liveRoutine.version}); restart run instead of resuming stale checkpoint`);
       err.rpcCode = ERROR_CODES.ROUTINE_STEP_FAILED;
+      throw err;
+    }
+
+    const expectedSnapshotVersion = params.expectedSnapshotVersion !== undefined
+      ? clampFiniteInt(params.expectedSnapshotVersion, -1, 0, 1_000_000_000, 'expectedSnapshotVersion')
+      : undefined;
+    if (expectedSnapshotVersion !== undefined && paused.pausedSnapshotVersion !== null && expectedSnapshotVersion !== paused.pausedSnapshotVersion) {
+      const err = new Error(`Snapshot version mismatch on resume (expected ${expectedSnapshotVersion}, paused at ${paused.pausedSnapshotVersion})`);
+      err.rpcCode = ERROR_CODES.STALE_REF;
       throw err;
     }
 
@@ -147,8 +165,9 @@ export class RoutineRunner {
       runId,
       routine: paused.pinnedRoutine,
       expectedVersion: paused.expectedVersion,
+      expectedIncarnationId: paused.expectedIncarnationId,
       tabId: paused.tabId,
-      cookieStoreId: paused.cookieStoreId ?? paused.pinnedRoutine.cookieStoreId ?? 'firefox-default',
+      cookieStoreId: paused.cookieStoreId ?? paused.pinnedRoutine.cookieStoreId ?? null,
       startIndex: paused.stepIndex,
       args: mergedArgs,
       options: paused.options,
@@ -158,16 +177,34 @@ export class RoutineRunner {
       pendingPatches: paused.pendingPatches,
       llmHealCalls: paused.llmHealCalls,
       suppliedHealRef: typeof params.healRef === 'string' && params.healRef.trim() ? params.healRef.trim() : null,
+      expectedSnapshotVersion,
+      pausedSnapshotVersion: paused.pausedSnapshotVersion ?? null,
+      pausedNodesByRef: paused.pausedNodesByRef ?? null,
     });
   }
 
   #verifyOriginBinding(routine, step, liveUrl) {
-    if (step.allowCrossOrigin === true) return { ok: true };
+    if (step.allowCrossOrigin === true) return { ok: true, expectedOrigin: '' };
     const expectedPattern = step.urlPattern || routine.urlPattern;
-    if (!expectedPattern) return { ok: true };
+    const isSecretStep = Boolean(step.anchor?.isPassword);
+    if (!expectedPattern) {
+      if (isSecretStep) {
+        return {
+          ok: false,
+          reason: `Secret step "${step.id}" has no bound origin urlPattern (specify concrete urlPattern or explicit allowCrossOrigin: true)`,
+        };
+      }
+      return { ok: true, expectedOrigin: '' };
+    }
     const expectedOrigin = extractOrigin(expectedPattern);
+    if (!expectedOrigin) {
+      return {
+        ok: false,
+        reason: `Invalid or wildcard-only origin pattern before step "${step.id}" (concrete origin required unless allowCrossOrigin: true)`,
+      };
+    }
     const liveOrigin = extractOrigin(liveUrl);
-    if (expectedOrigin && liveOrigin !== expectedOrigin) {
+    if (liveOrigin !== expectedOrigin) {
       return {
         ok: false,
         reason: `Origin mismatch before step "${step.id}": live origin "${liveOrigin || 'unknown'}" != expected "${expectedOrigin}" (cross-origin credential/action blocked)`,
@@ -176,14 +213,14 @@ export class RoutineRunner {
     if (!matchUrlPattern(expectedPattern, liveUrl)) {
       return {
         ok: false,
-        reason: `URL mismatch before step "${step.id}": live URL "${liveUrl}" does not match pattern "${expectedPattern}"`,
+        reason: `URL mismatch before step "${step.id}": live URL "${sanitizeUrlForDiagnostics(liveUrl)}" does not match pattern "${expectedPattern}"`,
       };
     }
-    return { ok: true };
+    return { ok: true, expectedOrigin };
   }
 
   async #executeFromStep(ctx) {
-    const { runId, routine, expectedVersion, tabId, args, options, outputs, stepLog, healsApplied, pendingPatches } = ctx;
+    const { runId, routine, expectedVersion, expectedIncarnationId, tabId, args, options, outputs, stepLog, healsApplied, pendingPatches } = ctx;
     let llmHealCalls = ctx.llmHealCalls;
     let suppliedHealRef = ctx.suppliedHealRef;
 
@@ -246,10 +283,10 @@ export class RoutineRunner {
           return this.#pauseForHumanGate(ctx, i, snap.humanGate.reason, llmHealCalls);
         }
         if (step.urlContains && !String(snap.url ?? '').includes(step.urlContains)) {
-          return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, `Assert failed: URL "${snap.url}" does not contain "${step.urlContains}"`);
+          return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, `Assert failed: URL "${sanitizeUrlForDiagnostics(snap.url)}" does not contain "${step.urlContains}"`, null, options);
         }
         if (step.textContains && !String(snap.text ?? '').toLowerCase().includes(step.textContains.toLowerCase())) {
-          return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, `Assert failed: page does not contain "${step.textContains}"`);
+          return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, `Assert failed: page does not contain "${step.textContains}"`, null, options);
         }
         if (step.role || step.labelContains) {
           const ok = (snap.nodes ?? []).some(n =>
@@ -257,7 +294,7 @@ export class RoutineRunner {
             && (!step.labelContains || String(n.label ?? '').toLowerCase().includes(step.labelContains.toLowerCase())),
           );
           if (!ok) {
-            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, `Assert failed: no node matched role="${step.role ?? '*'}" label="${step.labelContains ?? '*'}"`);
+            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, `Assert failed: no node matched role="${step.role ?? '*'}" label="${step.labelContains ?? '*'}"`, null, options);
           }
         }
         stepLog.push({ step: i + 1, id: step.id, kind: 'assert', ok: true, tier: 0 });
@@ -275,34 +312,44 @@ export class RoutineRunner {
         if (latestSnapshot?.humanGate?.detected) {
           return this.#pauseForHumanGate(ctx, i, latestSnapshot.humanGate.reason, llmHealCalls);
         }
-        this.#siteMemory?.observePage({
-          url: latestSnapshot.url,
-          cookieStoreId: ctx.cookieStoreId,
-          viewMode: 'act',
-          humanGate: latestSnapshot.humanGate,
-          snapshot: latestSnapshot,
-        });
 
         // CRITICAL SECURITY: verify live page origin & URL pattern BEFORE target resolution or secret injection!
         const originCheck = this.#verifyOriginBinding(routine, step, latestSnapshot.url);
         if (!originCheck.ok) {
-          return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, originCheck.reason);
+          return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, originCheck.reason, null, options);
         }
 
         let targetNode = null;
         let usedTier = 0;
         let healInfo = null;
 
-        // If resuming with an explicit MCP/CLI Tier-2 `healRef`, validate it strictly before executing!
+        // If resuming with an explicit MCP/CLI Tier-2 `healRef`, verify BOTH paused snapshot identity AND candidate safety!
         if (suppliedHealRef && i === ctx.startIndex) {
           const chosenRef = suppliedHealRef;
           suppliedHealRef = null;
           llmHealCalls++;
           const picked = (latestSnapshot.nodes ?? []).find(n => n.ref === chosenRef);
-          const check = validateHealedCandidate(step, picked, { allowHealDestructive: options.allowHealDestructive });
+          if (ctx.pausedNodesByRef) {
+            const expectedNode = ctx.pausedNodesByRef.get(chosenRef);
+            if (!expectedNode || !picked
+              || picked.role !== expectedNode.role
+              || picked.tag !== expectedNode.tag
+              || picked.label !== expectedNode.label
+              || String(picked.name ?? '') !== expectedNode.name
+              || Boolean(picked.redacted || picked.inputType === 'password') !== expectedNode.isPassword) {
+              return this.#failRun(
+                routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls,
+                ERROR_CODES.STALE_REF,
+                `Supplied healRef "${chosenRef}" no longer matches the paused snapshot control; re-run or re-inspect page`,
+                null,
+                options,
+              );
+            }
+          }
+          const check = validateHealedCandidate(step, picked, { allowHealDestructive: options.allowHealDestructive, isHeal: true });
           if (!check.ok) {
             const code = check.destructiveBlocked ? ERROR_CODES.ROUTINE_DESTRUCTIVE_BLOCKED : ERROR_CODES.ROUTINE_STEP_FAILED;
-            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, code, `Supplied healRef "${chosenRef}" rejected: ${check.reason}`);
+            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, code, `Supplied healRef "${chosenRef}" rejected: ${check.reason}`, null, options);
           }
           targetNode = picked;
           usedTier = 2;
@@ -330,7 +377,7 @@ export class RoutineRunner {
             const check = validateHealedCandidate(step, resolution.node, { allowHealDestructive: options.allowHealDestructive, isHeal: false });
             if (!check.ok) {
               const code = check.destructiveBlocked ? ERROR_CODES.ROUTINE_DESTRUCTIVE_BLOCKED : ERROR_CODES.ROUTINE_STEP_FAILED;
-              return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, code, check.reason);
+              return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, code, check.reason, null, options);
             }
             targetNode = resolution.node;
             usedTier = 0;
@@ -338,7 +385,7 @@ export class RoutineRunner {
             const check = validateHealedCandidate(step, resolution.node, { allowHealDestructive: options.allowHealDestructive, isHeal: true });
             if (!check.ok) {
               const code = check.destructiveBlocked ? ERROR_CODES.ROUTINE_DESTRUCTIVE_BLOCKED : ERROR_CODES.ROUTINE_STEP_FAILED;
-              return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, code, check.reason);
+              return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, code, check.reason, null, options);
             }
             targetNode = resolution.node;
             usedTier = 1;
@@ -356,7 +403,7 @@ export class RoutineRunner {
               updatedAnchor: resolution.updatedAnchor,
             };
           } else if (resolution.status === 'destructive_blocked') {
-            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_DESTRUCTIVE_BLOCKED, resolution.reason);
+            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_DESTRUCTIVE_BLOCKED, resolution.reason, null, options);
           } else if (options.autoHeal && this.#healer) {
             // Tier 2 (In-Process JS Healer Callback): validate role, password parity, control type, and destructive guard!
             llmHealCalls++;
@@ -369,10 +416,10 @@ export class RoutineRunner {
             });
             const pickedRef = llmDecision?.ref;
             const picked = (latestSnapshot.nodes ?? []).find(n => n.ref === pickedRef);
-            const check = validateHealedCandidate(step, picked, { allowHealDestructive: options.allowHealDestructive });
+            const check = validateHealedCandidate(step, picked, { allowHealDestructive: options.allowHealDestructive, isHeal: true });
             if (!check.ok) {
               const code = check.destructiveBlocked ? ERROR_CODES.ROUTINE_DESTRUCTIVE_BLOCKED : ERROR_CODES.ROUTINE_STEP_FAILED;
-              return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, code, `Tier-2 healer target rejected: ${check.reason}`);
+              return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, code, `Tier-2 healer target rejected: ${check.reason}`, null, options);
             }
             targetNode = picked;
             usedTier = 2;
@@ -390,10 +437,23 @@ export class RoutineRunner {
               updatedAnchor: createSemanticAnchor(picked, latestSnapshot),
             };
           } else if (options.autoHeal && options.pauseForHeal) {
-            // Tier 2 over MCP / CLI: return structured pause checkpoint with compact @eN snapshot!
+            // Tier 2 over MCP / CLI: return structured pause checkpoint with compact @eN snapshot
+            // and pin node identities so resume({ runId, healRef }) refuses shifted DOM targets!
+            const pausedNodesByRef = new Map();
+            for (const n of latestSnapshot.nodes ?? []) {
+              pausedNodesByRef.set(n.ref, {
+                role: n.role,
+                tag: n.tag,
+                label: n.label,
+                name: String(n.name ?? ''),
+                hrefPath: n.href ? extractHrefPath(n.href) : '',
+                isPassword: Boolean(n.redacted || n.inputType === 'password'),
+              });
+            }
             this.#storePaused(runId, {
               routineId: routine.id,
               expectedVersion,
+              expectedIncarnationId,
               pinnedRoutine: structuredClone(routine),
               pauseReason: 'awaiting_heal',
               tabId,
@@ -406,6 +466,8 @@ export class RoutineRunner {
               healsApplied,
               pendingPatches,
               llmHealCalls,
+              pausedSnapshotVersion: latestSnapshot.snapshotVersion ?? null,
+              pausedNodesByRef,
               createdAt: new Date().toISOString(),
             });
             return {
@@ -428,23 +490,26 @@ export class RoutineRunner {
             const code = resolution.status === 'ambiguous'
               ? ERROR_CODES.ROUTINE_AMBIGUOUS_HEAL
               : ERROR_CODES.ROUTINE_STEP_FAILED;
-            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, code, resolution.reason, resolution.candidates);
+            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, code, resolution.reason, resolution.candidates, options);
           }
         }
 
-        // Resolve parameterized value (if any)
+        // Carry action-time origin/URL & password parity constraints into page.act for post-focus revalidation!
         const actParams = {
           tabId,
           ref: targetNode.ref,
           action: step.action,
           expectedVersion: latestSnapshot.snapshotVersion,
+          ...(originCheck.expectedOrigin ? { expectedOrigin: originCheck.expectedOrigin } : {}),
+          ...(latestSnapshot.url && !step.allowCrossOrigin ? { expectedUrl: latestSnapshot.url } : {}),
+          expectedPassword: Boolean(step.anchor.isPassword),
           ...(step.anchor.isPassword ? { _sensitiveStep: true } : {}),
         };
         if (step.action === 'fill' || step.action === 'select') {
           if (step.valueParam) {
             const hasArg = Object.prototype.hasOwnProperty.call(args, step.valueParam);
             if (!hasArg && step.defaultValue === undefined) {
-              return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.INVALID_PARAMS, `Routine "${routine.id}" requires runtime arg "${step.valueParam}" for step ${i + 1}`);
+              return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.INVALID_PARAMS, `Routine "${routine.id}" requires runtime arg "${step.valueParam}" for step ${i + 1}`, null, options);
             }
             actParams.value = String(hasArg ? args[step.valueParam] : step.defaultValue);
           } else if (step.value !== undefined) {
@@ -460,10 +525,10 @@ export class RoutineRunner {
         if (step.postCondition) {
           const postSnap = await this.#dispatch(METHODS.PAGE_SNAPSHOT, { tabId });
           if (step.postCondition.urlContains && !String(postSnap.url ?? '').includes(step.postCondition.urlContains)) {
-            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, `Post-condition failed after step ${i + 1}: URL missing "${step.postCondition.urlContains}"`);
+            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, `Post-condition failed after step ${i + 1}: URL missing "${step.postCondition.urlContains}"`, null, options);
           }
           if (step.postCondition.textContains && !String(postSnap.text ?? '').toLowerCase().includes(step.postCondition.textContains.toLowerCase())) {
-            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, `Post-condition failed after step ${i + 1}: page missing "${step.postCondition.textContains}"`);
+            return this.#failRun(routine, runId, tabId, i, stepLog, healsApplied, llmHealCalls, ERROR_CODES.ROUTINE_STEP_FAILED, `Post-condition failed after step ${i + 1}: page missing "${step.postCondition.textContains}"`, null, options);
           }
         }
 
@@ -498,7 +563,7 @@ export class RoutineRunner {
     // Transactional patch commit: ONLY commit auto-patches after full routine completion!
     let finalVersion = expectedVersion;
     if (pendingPatches.length > 0 && options.autoPatch) {
-      const patched = this.#store.patchStepsBatch(routine.id, expectedVersion, pendingPatches);
+      const patched = this.#store.patchStepsBatch(routine.id, expectedVersion, pendingPatches, expectedIncarnationId);
       if (patched) {
         finalVersion = patched.version;
         for (const h of healsApplied) h.patchedToVersion = finalVersion;
@@ -507,12 +572,14 @@ export class RoutineRunner {
 
     const llmTurnsAvoided = Math.max(0, routine.steps.length - llmHealCalls);
     const tokensSavedEstimate = llmTurnsAvoided * ESTIMATED_TOKENS_PER_AGENT_TURN;
-    this.#store.recordRunTelemetry(routine.id, {
-      succeeded: true,
-      heals: healsApplied.length,
-      tokensSaved: tokensSavedEstimate,
-      llmTurnsAvoided,
-    });
+    if (!options.dryRunHeals) {
+      this.#store.recordRunTelemetry(routine.id, {
+        succeeded: true,
+        heals: healsApplied.length,
+        tokensSaved: tokensSavedEstimate,
+        llmTurnsAvoided,
+      }, expectedIncarnationId);
+    }
 
     return {
       runId,
@@ -539,6 +606,7 @@ export class RoutineRunner {
     this.#storePaused(ctx.runId, {
       routineId: ctx.routine.id,
       expectedVersion: ctx.expectedVersion,
+      expectedIncarnationId: ctx.expectedIncarnationId,
       pinnedRoutine: structuredClone(ctx.routine),
       pauseReason: 'human_gate',
       tabId: ctx.tabId,
@@ -551,6 +619,8 @@ export class RoutineRunner {
       healsApplied: ctx.healsApplied,
       pendingPatches: ctx.pendingPatches,
       llmHealCalls,
+      pausedSnapshotVersion: null,
+      pausedNodesByRef: null,
       createdAt: new Date().toISOString(),
     });
     return {
@@ -567,13 +637,15 @@ export class RoutineRunner {
     };
   }
 
-  #failRun(routine, runId, tabId, stepIndex, stepLog, healsApplied, llmHealCalls, code, message, candidates = null) {
-    this.#store.recordRunTelemetry(routine.id, {
-      succeeded: false,
-      heals: 0,
-      tokensSaved: 0,
-      llmTurnsAvoided: 0,
-    });
+  #failRun(routine, runId, tabId, stepIndex, stepLog, healsApplied, llmHealCalls, code, message, candidates = null, options = null) {
+    if (!options?.dryRunHeals) {
+      this.#store.recordRunTelemetry(routine.id, {
+        succeeded: false,
+        heals: 0,
+        tokensSaved: 0,
+        llmTurnsAvoided: 0,
+      }, routine.incarnationId);
+    }
     const err = new Error(message);
     err.rpcCode = code;
     err.rpcData = {

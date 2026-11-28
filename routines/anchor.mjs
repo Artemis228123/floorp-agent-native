@@ -78,11 +78,89 @@ export function extractOriginPath(rawUrl) {
 
 export function extractOrigin(rawUrl) {
   if (!rawUrl) return '';
+  const str = String(rawUrl).trim();
+  const schemeIdx = str.indexOf('://');
+  if (schemeIdx > 0) {
+    const slashIdx = str.indexOf('/', schemeIdx + 3);
+    const authority = slashIdx === -1 ? str.slice(schemeIdx + 3) : str.slice(schemeIdx + 3, slashIdx);
+    if (authority.includes('*')) return '';
+  }
   try {
-    return new URL(String(rawUrl)).origin;
+    const u = new URL(str);
+    if (!u.origin || u.origin === 'null' || u.hostname.includes('*')) return '';
+    return u.origin;
   } catch {
     return '';
   }
+}
+
+const SENSITIVE_PARAM_TOKENS = new Set([
+  'token', 'secret', 'password', 'passwd', 'pwd', 'key', 'apikey', 'auth', 'authorization',
+  'session', 'sid', 'cookie', 'jwt', 'bearer', 'code', 'sig', 'signature', 'credential',
+  'cred', 'nonce', 'otp', 'pin', 'csrf', 'xsrf',
+]);
+
+function isSensitiveParamName(paramName) {
+  const normalized = String(paramName ?? '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  if (!normalized) return false;
+  const compact = normalized.replace(/\s+/g, '');
+  if (SENSITIVE_PARAM_TOKENS.has(compact)) return true;
+  for (const tok of normalized.split(/\s+/)) {
+    if (SENSITIVE_PARAM_TOKENS.has(tok)) return true;
+  }
+  return false;
+}
+
+/**
+ * Shared URL sanitizer for persisted navigation steps and error diagnostics:
+ *  - Strips userinfo (`user:pass@`) and URL fragments (`#access_token=...`) unconditionally
+ *  - When `stripAllQuery` is true (for diagnostics), strips the entire query string
+ *  - Otherwise removes sensitive credential/session query parameters (including camelCase/snake_case)
+ */
+export function sanitizeUrlForStorage(rawUrl, options = {}) {
+  if (!rawUrl) return '';
+  const str = String(rawUrl).trim().slice(0, 1024);
+  const stripAllQuery = options.stripAllQuery === true;
+  try {
+    const u = new URL(str);
+    u.username = '';
+    u.password = '';
+    u.hash = '';
+    if (stripAllQuery) {
+      u.search = '';
+    } else {
+      for (const k of [...u.searchParams.keys()]) {
+        if (isSensitiveParamName(k)) u.searchParams.delete(k);
+      }
+    }
+    return u.toString().slice(0, 512);
+  } catch {
+    // Strip authority userinfo, query, and fragment safely on non-standard URLs
+    return str.replace(/\/\/[^/@\s]+@/, '//').split(/[?#]/)[0].slice(0, 512);
+  }
+}
+
+export function sanitizeUrlForDiagnostics(rawUrl) {
+  return sanitizeUrlForStorage(rawUrl, { stripAllQuery: true });
+}
+
+function normalizeUrlPattern(pattern) {
+  const raw = String(pattern ?? '').trim();
+  if (!raw) return '';
+  const schemeIdx = raw.indexOf('://');
+  if (schemeIdx > 0) {
+    const slashAfterOrigin = raw.indexOf('/', schemeIdx + 3);
+    if (slashAfterOrigin === -1) return `${raw}/`;
+    const originPart = raw.slice(0, slashAfterOrigin);
+    const rawPath = raw.slice(slashAfterOrigin).split(/[?#]/)[0];
+    const normPath = rawPath.replace(/\/+$/, '') || '/';
+    return `${originPart}${normPath}`;
+  }
+  return raw.split(/[?#]/)[0].replace(/\/+$/, '') || '/';
 }
 
 /**
@@ -109,12 +187,14 @@ export function generalizeUrlPattern(rawUrl) {
 
 /**
  * ReDoS-safe wildcard matcher (`*` matches any non-empty or empty run, capped at 16 wildcards).
+ * Normalizes root paths identically on both operands so `https://example.com/` matches itself!
  * Never constructs a dynamic RegExp from untrusted strings.
  */
 export function matchUrlPattern(pattern, rawUrl) {
   if (!pattern || !rawUrl) return false;
   const target = extractOriginPath(rawUrl);
-  const pat = String(pattern).trim().replace(/\/+$/, '') || '/';
+  const pat = normalizeUrlPattern(pattern);
+  if (!pat || !target) return false;
   if (pat === target) return true;
   const parts = pat.split('*');
   if (parts.length === 1) return pat === target;

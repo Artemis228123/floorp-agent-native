@@ -12,7 +12,7 @@
  *  - Detects human verification gates and signals handoff (NEVER attempts bypass)
  */
 
-import { clearTimeout, setTimeout } from 'resource://gre/modules/Timer.sys.mjs';
+import { clearInterval, clearTimeout, setInterval, setTimeout } from 'resource://gre/modules/Timer.sys.mjs';
 
 const MAX_NODES_CAP = 500;
 const MAX_VISITED_DOM_NODES = 6000;
@@ -498,7 +498,18 @@ export class AgentNativeChild extends JSWindowActorChild {
   }
 
   #performAction(data) {
-    const { ref, action, value, key, deltaY, expectedVersion } = data;
+    const {
+      ref,
+      action,
+      value,
+      key,
+      deltaY,
+      expectedVersion,
+      expectedOrigin,
+      expectedUrl,
+      expectedPassword,
+      _sensitiveStep,
+    } = data;
     if (action === 'scroll') {
       const scrollOpts = Cu.cloneInto({ top: clampInt(deltaY, 480, -20_000, 20_000), behavior: 'instant' }, this.contentWindow);
       this.contentWindow.scrollBy(scrollOpts);
@@ -512,6 +523,45 @@ export class AgentNativeChild extends JSWindowActorChild {
       this.#refToWeak.delete(ref);
       return { ok: false, code: 'STALE_REF', error: `Element ${ref} is detached or expired; re-snapshot first.` };
     }
+
+    const extractOriginPathLocal = (raw) => {
+      try {
+        const u = new URL(String(raw));
+        return `${u.origin}${u.pathname.replace(/\/+$/, '') || '/'}`;
+      } catch {
+        return '';
+      }
+    };
+
+    const verifyActionInvariants = () => {
+      if (!el.isConnected || el.ownerDocument !== this.document) {
+        return { ok: false, code: 'STALE_REF', error: `Element ${ref} detached or changed document before action.` };
+      }
+      const liveHref = this.document?.location?.href ?? '';
+      if (expectedOrigin) {
+        let liveOrigin = '';
+        try { liveOrigin = new URL(liveHref).origin; } catch {}
+        if (liveOrigin !== expectedOrigin) {
+          return { ok: false, code: 'STALE_REF', error: 'Document origin changed before action execution.' };
+        }
+      }
+      if (expectedUrl) {
+        const expPath = extractOriginPathLocal(expectedUrl);
+        const livePath = extractOriginPathLocal(liveHref);
+        if (expPath && livePath !== expPath) {
+          return { ok: false, code: 'STALE_REF', error: 'Same-document route changed before action execution.' };
+        }
+      }
+      const livePassword = el.tagName?.toLowerCase() === 'input' && String(el.type ?? '').toLowerCase() === 'password';
+      if (expectedPassword !== undefined && livePassword !== Boolean(expectedPassword)) {
+        return { ok: false, code: 'STALE_REF', error: 'Target control password state changed before action execution.' };
+      }
+      return { ok: true, livePassword };
+    };
+
+    const preCheck = verifyActionInvariants();
+    if (!preCheck.ok) return preCheck;
+
     const state = this.#checkActionability(el);
     if (!state.actionable) {
       return {
@@ -523,29 +573,41 @@ export class AgentNativeChild extends JSWindowActorChild {
       };
     }
 
-    const isPassword = el.tagName?.toLowerCase() === 'input' && String(el.type ?? '').toLowerCase() === 'password';
+    const redactResponse = Boolean(_sensitiveStep || expectedPassword || preCheck.livePassword);
 
     if (action === 'click') {
       el.focus();
+      const postFocus = verifyActionInvariants();
+      if (!postFocus.ok) return postFocus;
       el.click();
       return { ok: true, ref, action };
     }
     if (action === 'fill') {
       el.focus();
+      // Revalidate origin, route, connectivity, and password parity AFTER focus() handler runs!
+      const postFocus = verifyActionInvariants();
+      if (!postFocus.ok) return postFocus;
+      const postState = this.#checkActionability(el);
+      if (!postState.actionable) {
+        return { ok: false, code: 'ELEMENT_NOT_ACTIONABLE', error: `Element ${ref} became non-actionable on focus` };
+      }
       el.value = String(value ?? '');
       const evInit = Cu.cloneInto({ bubbles: true }, this.contentWindow);
       el.dispatchEvent(new this.contentWindow.Event('input', evInit));
       el.dispatchEvent(new this.contentWindow.Event('change', evInit));
-      return isPassword
+      return (redactResponse || postFocus.livePassword)
         ? { ok: true, ref, action, redacted: true }
         : { ok: true, ref, action, value: el.value };
     }
     if (action === 'select') {
       const tag = el.tagName?.toLowerCase() ?? '';
       const role = inferRole(el, tag);
-      if (isPassword || (tag !== 'select' && role !== 'combobox' && role !== 'listbox')) {
+      if (redactResponse || (tag !== 'select' && role !== 'combobox' && role !== 'listbox')) {
         return { ok: false, code: 'INVALID_ACTION', error: `Action "select" requires a <select>/combobox control, not <${tag}>` };
       }
+      el.focus();
+      const postFocus = verifyActionInvariants();
+      if (!postFocus.ok) return postFocus;
       el.value = String(value ?? '');
       const evInit = Cu.cloneInto({ bubbles: true }, this.contentWindow);
       el.dispatchEvent(new this.contentWindow.Event('change', evInit));
@@ -555,6 +617,8 @@ export class AgentNativeChild extends JSWindowActorChild {
       const desired = action === 'check';
       if (Boolean(el.checked) !== desired) {
         el.focus();
+        const postFocus = verifyActionInvariants();
+        if (!postFocus.ok) return postFocus;
         el.click();
       }
       return { ok: true, ref, action, checked: Boolean(el.checked) };
@@ -562,10 +626,12 @@ export class AgentNativeChild extends JSWindowActorChild {
     if (action === 'pressKey') {
       const keyName = String(key ?? 'Enter');
       el.focus();
+      const postFocus = verifyActionInvariants();
+      if (!postFocus.ok) return postFocus;
       const keyInit = Cu.cloneInto({ key: keyName, bubbles: true }, this.contentWindow);
       el.dispatchEvent(new this.contentWindow.KeyboardEvent('keydown', keyInit));
       el.dispatchEvent(new this.contentWindow.KeyboardEvent('keyup', keyInit));
-      return isPassword
+      return (redactResponse || postFocus.livePassword)
         ? { ok: true, ref, action, redacted: true }
         : { ok: true, ref, action, key: keyName };
     }
@@ -660,13 +726,16 @@ export class AgentNativeChild extends JSWindowActorChild {
       const root = doc.documentElement ?? doc.body;
       if (!root) return !textContains && !roleFilter && !labelContains;
 
-      const sharedBudget = { remaining: MAX_VISITED_DOM_NODES };
+      // Give text and element predicates independent bounded budgets so a large text pass
+      // cannot starve an early matching interactive control!
       if (textContains) {
-        const txt = collectTextWithShadows(root, 32_000, sharedBudget, foundShadows, 0).toLowerCase();
+        const textBudget = { remaining: MAX_VISITED_DOM_NODES };
+        const txt = collectTextWithShadows(root, 32_000, textBudget, foundShadows, 0).toLowerCase();
         if (!txt.includes(textContains)) return false;
       }
       if (roleFilter || labelContains) {
-        if (!findElementWithShadows(root, sharedBudget, foundShadows, 0)) return false;
+        const elemBudget = { remaining: MAX_VISITED_DOM_NODES };
+        if (!findElementWithShadows(root, elemBudget, foundShadows, 0)) return false;
       }
       return true;
     };
@@ -682,6 +751,7 @@ export class AgentNativeChild extends JSWindowActorChild {
       const observers = [];
       let timer = null;
       let coalesceTimer = null;
+      let urlPollInterval = null;
 
       const finish = (payload) => {
         if (settled) return;
@@ -694,6 +764,10 @@ export class AgentNativeChild extends JSWindowActorChild {
           clearTimeout(coalesceTimer);
           coalesceTimer = null;
         }
+        if (urlPollInterval !== null) {
+          clearInterval(urlPollInterval);
+          urlPollInterval = null;
+        }
         for (const obs of observers) {
           try { obs.disconnect(); } catch {}
         }
@@ -701,6 +775,10 @@ export class AgentNativeChild extends JSWindowActorChild {
         observedTargets.clear();
         this.#abort.signal.removeEventListener('abort', onAbort);
         try { win.removeEventListener('pagehide', onAbort); } catch {}
+        if (urlContains) {
+          try { win.removeEventListener('hashchange', onLocationChange); } catch {}
+          try { win.removeEventListener('popstate', onLocationChange); } catch {}
+        }
         resolve(payload);
       };
 
@@ -708,12 +786,25 @@ export class AgentNativeChild extends JSWindowActorChild {
         finish({ ok: false, code: 'WAIT_TIMEOUT', matched: false, elapsedMs: Date.now() - startMs, error: 'Page navigated or destroyed while waiting' });
       };
 
-      this.#abort.signal.addEventListener('abort', onAbort, { once: true });
-      win.addEventListener('pagehide', onAbort, { once: true });
+      const onLocationChange = () => {
+        if (!settled && checkNow()) {
+          finish({ ok: true, matched: true, elapsedMs: Date.now() - startMs, url: doc.location?.href ?? '' });
+        }
+      };
 
-      const observeInit = typeof Cu?.cloneInto === 'function'
-        ? Cu.cloneInto({ childList: true, subtree: true, attributes: true, characterData: true }, win)
-        : { childList: true, subtree: true, attributes: true, characterData: true };
+      this.#abort.signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        win.addEventListener('pagehide', onAbort, { once: true });
+        if (urlContains) {
+          win.addEventListener('hashchange', onLocationChange);
+          win.addEventListener('popstate', onLocationChange);
+          // Bounded 100ms check catches SPA history.pushState/replaceState changes that emit no DOM mutation or popstate
+          urlPollInterval = setInterval(onLocationChange, 100);
+        }
+      } catch (listenErr) {
+        finish({ ok: false, code: 'WAIT_TIMEOUT', matched: false, elapsedMs: Date.now() - startMs, error: `Failed to register wait listeners: ${String(listenErr)}` });
+        return;
+      }
 
       const onMutate = () => {
         if (settled || coalesceTimer !== null) return;
@@ -730,9 +821,19 @@ export class AgentNativeChild extends JSWindowActorChild {
         }, 25);
       };
 
-      const exportedCallback = typeof Cu?.exportFunction === 'function'
-        ? Cu.exportFunction(onMutate, win)
-        : onMutate;
+      let observeInit;
+      let exportedCallback;
+      try {
+        observeInit = typeof Cu?.cloneInto === 'function'
+          ? Cu.cloneInto({ childList: true, subtree: true, attributes: true, characterData: true }, win)
+          : { childList: true, subtree: true, attributes: true, characterData: true };
+        exportedCallback = typeof Cu?.exportFunction === 'function'
+          ? Cu.exportFunction(onMutate, win)
+          : onMutate;
+      } catch (xrayErr) {
+        finish({ ok: false, code: 'WAIT_TIMEOUT', matched: false, elapsedMs: Date.now() - startMs, error: `Failed to export wait observer callback: ${String(xrayErr)}` });
+        return;
+      }
 
       const attachObserver = (target, isPrimary) => {
         if (!target || settled || observedTargets.has(target) || observers.length >= MAX_WAIT_OBSERVERS) return true;

@@ -60,7 +60,14 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(childActor, /shadowRoot/, 'child actor must support bounded open shadow DOM traversal');
   assert.match(childActor, /AgentNative:WaitFor/, 'child actor must support event-driven AgentNative:WaitFor');
   assert.match(childActor, /resource:\/\/gre\/modules\/Timer\.sys\.mjs/, 'child actor waitFor must use privileged Timer.sys.mjs instead of content win.setTimeout');
+  assert.match(childActor, /clearInterval, clearTimeout, setInterval, setTimeout/, 'child actor waitFor must import privileged interval + timeout timers');
+  assert.match(childActor, /hashchange/, 'child actor waitFor must listen for same-document hashchange events');
+  assert.match(childActor, /popstate/, 'child actor waitFor must listen for same-document popstate events');
+  assert.match(childActor, /textBudget/, 'child actor waitFor must isolate text and element traversal budgets');
+  assert.match(childActor, /elemBudget/, 'child actor waitFor must isolate element traversal budget');
+  assert.match(childActor, /verifyActionInvariants/, 'child actor page.act must revalidate origin, route, and password parity after focus()');
   assert.match(childActor, /Cu\.exportFunction/, 'child actor waitFor must export MutationObserver callback across Xray via Cu.exportFunction');
+  assert.match(childActor, /catch \(xrayErr\)/, 'child actor waitFor must catch Cu.exportFunction errors and clean up listeners');
   assert.match(childActor, /doc\.documentElement \?\? doc\.body/, 'child actor waitFor must observe doc.documentElement for early DOM readiness');
   assert.match(childActor, /MAX_WAIT_OBSERVERS/, 'child actor waitFor must cap Shadow DOM MutationObservers');
   assert.match(childActor, /MutationObserver/, 'child actor waitFor must use MutationObserver with disconnect cleanup');

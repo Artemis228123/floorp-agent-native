@@ -262,8 +262,9 @@ export class LiveNativeMessagingBridge {
     }
 
     try {
-      // Enforce container scope where tabId targets resolve!
+      // Enforce container scope where tabId targets resolve, and capture verified container directly!
       const allowedContainers = this.#policy.getAllowedContainerIds();
+      let verifiedCookieStoreId = null;
       if (allowedContainers && TAB_TARGETED_METHODS.has(check.method) && normalizedParams.tabId !== undefined) {
         const tabsReply = await this.#sendRawToBrowser(METHODS.TABS_LIST, {});
         if (tabsReply?.error || !Array.isArray(tabsReply?.result)) {
@@ -273,8 +274,12 @@ export class LiveNativeMessagingBridge {
           this.#rememberTabContainer(Number(t.tabId), t.cookieStoreId);
         }
         const targetTab = tabsReply.result.find(t => t.tabId === Number(normalizedParams.tabId));
-        if (targetTab && !this.#policy.isContainerAllowed(targetTab.cookieStoreId)) {
-          return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, `Tab ${targetTab.tabId} belongs to container "${targetTab.cookieStoreId}" outside session scope`);
+        if (targetTab) {
+          this.#rememberTabContainer(Number(targetTab.tabId), targetTab.cookieStoreId);
+          verifiedCookieStoreId = targetTab.cookieStoreId;
+          if (!this.#policy.isContainerAllowed(targetTab.cookieStoreId)) {
+            return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, `Tab ${targetTab.tabId} belongs to container "${targetTab.cookieStoreId}" outside session scope`);
+          }
         }
       }
 
@@ -293,8 +298,8 @@ export class LiveNativeMessagingBridge {
         return createErrorResponse(check.id, browserReply.error.code ?? ERROR_CODES.INTERNAL_ERROR, browserReply.error.message, browserReply.error.data);
       }
 
-      // Observe live browser actions/snapshots into RoutineEngine trace miner & site memory (bounded)
-      this.#observeLiveResult(check.method, normalizedParams, browserReply.result);
+      // Observe live browser actions/snapshots into RoutineEngine using verified container ONLY (never guess default!)
+      this.#observeLiveResult(check.method, normalizedParams, browserReply.result, verifiedCookieStoreId);
 
       // Constrain unfiltered list/export results to granted container stores
       let finalResult = browserReply.result;
@@ -333,39 +338,55 @@ export class LiveNativeMessagingBridge {
 
   #rememberTabContainer(tabId, cookieStoreId) {
     if (!Number.isInteger(tabId) || !cookieStoreId) return;
-    if (this.#tabContainers.size >= 128 && !this.#tabContainers.has(tabId)) {
+    if (this.#tabContainers.has(tabId)) {
+      this.#tabContainers.delete(tabId);
+    } else if (this.#tabContainers.size >= 128) {
       const oldest = this.#tabContainers.keys().next().value;
       if (oldest !== undefined) this.#tabContainers.delete(oldest);
     }
     this.#tabContainers.set(tabId, String(cookieStoreId).slice(0, 64));
   }
 
-  #observeLiveResult(method, params, result) {
+  #resolveAuthoritativeStore(tid, result, verifiedCookieStoreId, fallbackParamStore = null) {
+    const storeId = verifiedCookieStoreId
+      ?? (result && typeof result.cookieStoreId === 'string' && result.cookieStoreId ? result.cookieStoreId : null)
+      ?? (Number.isInteger(tid) ? (this.#tabContainers.get(tid) ?? null) : null)
+      ?? (typeof fallbackParamStore === 'string' && fallbackParamStore ? fallbackParamStore : null);
+    if (storeId && Number.isInteger(tid)) {
+      this.#rememberTabContainer(tid, storeId);
+    }
+    return storeId;
+  }
+
+  #observeLiveResult(method, params, result, verifiedCookieStoreId = null) {
     if (!result || typeof result !== 'object') return;
     if (method === METHODS.TABS_LIST && Array.isArray(result)) {
       for (const t of result.slice(0, 128)) this.#rememberTabContainer(Number(t.tabId), t.cookieStoreId);
     } else if ((method === METHODS.TABS_OPEN || method === METHODS.TABS_OPEN_BG_WINDOW) && result.tabId !== undefined) {
-      this.#rememberTabContainer(Number(result.tabId), result.cookieStoreId ?? params.cookieStoreId ?? 'firefox-default');
+      this.#rememberTabContainer(Number(result.tabId), result.cookieStoreId ?? params.cookieStoreId ?? null);
     } else if (method === METHODS.TABS_CLOSE) {
       this.#tabSnapshots.delete(Number(params.tabId));
       this.#tabContainers.delete(Number(params.tabId));
     } else if (method === METHODS.TABS_NAVIGATE) {
       const tid = Number(params.tabId);
       this.#tabSnapshots.delete(tid);
+      const storeId = this.#resolveAuthoritativeStore(tid, result, verifiedCookieStoreId, params.cookieStoreId);
+      if (!storeId) return; // Never mis-attribute unknown-container tab to firefox-default!
       this.#routineEngine.observeAction({
         kind: 'navigate',
         tabId: tid,
-        cookieStoreId: this.#tabContainers.get(tid) ?? params.cookieStoreId ?? 'firefox-default',
+        cookieStoreId: storeId,
         url: result.url ?? params.url,
       });
     } else if (method === METHODS.PAGE_SNAPSHOT && Array.isArray(result.nodes)) {
       const tid = Number(params.tabId);
-      const storeId = this.#tabContainers.get(tid) ?? 'firefox-default';
       if (this.#tabSnapshots.size >= 64 && !this.#tabSnapshots.has(tid)) {
         const oldest = this.#tabSnapshots.keys().next().value;
         if (oldest !== undefined) this.#tabSnapshots.delete(oldest);
       }
       this.#tabSnapshots.set(tid, result);
+      const storeId = this.#resolveAuthoritativeStore(tid, result, verifiedCookieStoreId);
+      if (!storeId) return;
       this.#routineEngine.observePage({ url: result.url, cookieStoreId: storeId, viewMode: 'act', humanGate: result.humanGate, snapshot: result });
     } else if (method === METHODS.PAGE_DIFF) {
       // page.diff re-snapshots & resets @eN refs on the tab; drop cached prior snapshot to prevent ref drift
@@ -376,7 +397,8 @@ export class LiveNativeMessagingBridge {
       }
     } else if (method === METHODS.PAGE_READ && !params.passive) {
       const tid = Number(params.tabId);
-      const storeId = this.#tabContainers.get(tid) ?? 'firefox-default';
+      const storeId = this.#resolveAuthoritativeStore(tid, result, verifiedCookieStoreId);
+      if (!storeId) return;
       this.#routineEngine.observePage({ url: result.url, cookieStoreId: storeId, viewMode: 'read', humanGate: result.humanGate });
       // Metadata-only read trace event (zero response text/markdown)
       this.#routineEngine.observeAction({
@@ -387,7 +409,8 @@ export class LiveNativeMessagingBridge {
       });
     } else if (method === METHODS.HAR_EXPORT && !params.passive) {
       const tid = Number.isInteger(Number(params.tabId)) && params.tabId !== undefined ? Number(params.tabId) : null;
-      const storeId = params.cookieStoreId ?? (tid !== null ? this.#tabContainers.get(tid) : null) ?? 'firefox-default';
+      const storeId = this.#resolveAuthoritativeStore(tid, result, verifiedCookieStoreId, params.cookieStoreId);
+      if (!storeId) return;
       const snap = tid !== null ? this.#tabSnapshots.get(tid) : null;
       // Metadata-only harExport trace event (zero bodies/headers)
       this.#routineEngine.observeAction({
@@ -400,12 +423,14 @@ export class LiveNativeMessagingBridge {
       const tid = Number(params.tabId);
       const snap = this.#tabSnapshots.get(tid) ?? null;
       const node = snap?.nodes?.find(n => n.ref === params.ref) ?? null;
+      const storeId = this.#resolveAuthoritativeStore(tid, result, verifiedCookieStoreId);
+      if (!storeId) return;
       const isSensitive = Boolean(params._sensitiveStep || result.redacted || node?.redacted || node?.inputType === 'password');
       this.#routineEngine.observeAction({
         kind: 'act',
         action: params.action,
         tabId: tid,
-        cookieStoreId: this.#tabContainers.get(tid) ?? 'firefox-default',
+        cookieStoreId: storeId,
         url: snap?.url ?? '',
         node,
         snapshot: snap,
