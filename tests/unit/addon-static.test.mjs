@@ -81,8 +81,8 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(bgSource, /getAllCookieStores/, 'background.js cookies.importJar must validate store existence before first cookie write');
   assert.match(bgSource, /Number\.isSafeInteger\(details\.tabId\) && details\.tabId >= 0/, 'background.js must normalize tabId on HAR ingestion');
   assert.match(bgSource, /String\(details\.cookieStoreId \?\? 'firefox-default'\)\.slice\(0, 64\)/, 'background.js must cap cookieStoreId on HAR ingestion');
-  assert.match(bgSource, /function pushHarEntry\(entry\)[\s\S]*?Number\.isSafeInteger\(entry\._tabId\) && entry\._tabId >= 0/, 'background.js pushHarEntry must enforce safe non-negative tabId');
-  assert.match(bgSource, /const fixedMarker = \(entry\) => \(\{[\s\S]*?Number\.isSafeInteger\(entry\._tabId\) && entry\._tabId >= 0/, 'background.js fixedMarker must independently enforce safe non-negative tabId');
+  assert.match(bgSource, /function pushHarEntry\(entry\)\s*\{[^}]*Number\.isSafeInteger\(entry\._tabId\) && entry\._tabId >= 0/, 'background.js pushHarEntry must independently enforce safe non-negative tabId inside its own body');
+  assert.match(bgSource, /const fixedMarker = \(entry\) => \(\{[\s\S]{0,400}Number\.isSafeInteger\(entry\._tabId\) && entry\._tabId >= 0/, 'background.js fixedMarker must independently enforce safe non-negative tabId');
   assert.doesNotMatch(bgSource, /item\.byteSize/, 'background.js har.clear must sum item.bytes (never undefined item.byteSize)');
   assert.match(bgSource, /case 'page\.peekSnapshot':[\s\S]*?unavailable: true/, 'background.js page.peekSnapshot must stay passive on cold cache');
 
