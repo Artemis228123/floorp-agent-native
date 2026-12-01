@@ -898,6 +898,11 @@ export class FloorpNativeRuntime {
       case METHODS.PREFS_SET: {
         const name = String(params.name ?? '');
         if (!name) throw new Error('Preference name is required');
+        if (name.startsWith('extensions.agentNative.')) {
+          const err = new Error(`Refusing to modify protected control-plane preference "${name}" via RPC`);
+          err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+          throw err;
+        }
         const previous = this.#prefs.get(name) ?? { type: 'invalid', value: null, hasUserValue: false, isLocked: false };
         if (previous.isLocked) throw new Error(`Preference "${name}" is locked by policy`);
         if (params.value === null) {
@@ -938,7 +943,7 @@ export class FloorpNativeRuntime {
         const skippedLocked = [];
         for (const [k, v] of saved.entries()) {
           const live = this.#prefs.get(k);
-          if (live?.isLocked || v.isLocked) {
+          if (k.startsWith('extensions.agentNative.') || live?.isLocked || v.isLocked) {
             skippedLocked.push(k);
             continue;
           }

@@ -105,6 +105,48 @@
         "type": "function",
         "async": true,
         "parameters": []
+      },
+      {
+        "name": "hasDirectHostConfig",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "connectDirectHost",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "postDirectHostMessage",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "message", "type": "any" }
+        ]
+      },
+      {
+        "name": "disconnectDirectHost",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      }
+    ],
+    "events": [
+      {
+        "name": "onDirectHostMessage",
+        "type": "function",
+        "parameters": [
+          { "name": "message", "type": "any" }
+        ]
+      },
+      {
+        "name": "onDirectHostDisconnect",
+        "type": "function",
+        "parameters": [
+          { "name": "reason", "type": "string", "optional": true }
+        ]
       }
     ]
   }

@@ -373,7 +373,17 @@ export class AgentNativeChild extends JSWindowActorChild {
       const cx = rect.left + rect.width / 2;
       const cy = rect.top + rect.height / 2;
       if (cx >= 0 && cy >= 0 && cx <= win.innerWidth && cy <= win.innerHeight) {
-        const topEl = this.document.elementFromPoint(cx, cy);
+        // Walk into open shadow roots so controls inside Web Components are NOT falsely marked obscured by their shadow host!
+        let topEl = this.document.elementFromPoint(cx, cy);
+        let depth = 0;
+        while (topEl && topEl !== el && topEl.shadowRoot && depth < MAX_SHADOW_DEPTH) {
+          depth++;
+          const inner = typeof topEl.shadowRoot.elementFromPoint === 'function'
+            ? topEl.shadowRoot.elementFromPoint(cx, cy)
+            : null;
+          if (!inner || inner === topEl) break;
+          topEl = inner;
+        }
         if (topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el)) {
           obscuredBy = topEl.getAttribute?.('aria-label') || topEl.id || topEl.tagName.toLowerCase();
         }
@@ -385,6 +395,47 @@ export class AgentNativeChild extends JSWindowActorChild {
       obscuredBy,
       actionable: !hidden && !zeroSized && !disabled && !obscuredBy,
     };
+  }
+
+  #computeAccessibleLabel(el, tag, isPassword, visitBudget) {
+    const ariaLabel = el.getAttribute?.('aria-label');
+    if (ariaLabel && ariaLabel.trim()) return ariaLabel.replace(/\s+/g, ' ').trim().slice(0, 120);
+
+    const labelledBy = el.getAttribute?.('aria-labelledby');
+    if (labelledBy && labelledBy.trim()) {
+      const rootNode = typeof el.getRootNode === 'function' ? el.getRootNode() : this.document;
+      const ids = labelledBy.trim().split(/\s+/).slice(0, 4);
+      const parts = [];
+      for (const id of ids) {
+        const refEl = typeof rootNode?.getElementById === 'function' ? rootNode.getElementById(id) : this.document.getElementById?.(id);
+        if (refEl) {
+          const txt = collectBoundedText(refEl, 120, visitBudget);
+          if (txt) parts.push(txt);
+        }
+      }
+      if (parts.length > 0) return parts.join(' ').slice(0, 120);
+    }
+
+    // Standard HTML <label for="..."> or wrapping <label> association
+    if (el.labels && el.labels.length > 0) {
+      const labelTxt = collectBoundedText(el.labels[0], 120, visitBudget);
+      if (labelTxt) return labelTxt.slice(0, 120);
+    }
+
+    if (tag !== 'input' && tag !== 'select' && tag !== 'textarea') {
+      const textTxt = collectBoundedText(el, 120, visitBudget);
+      if (textTxt) return textTxt.slice(0, 120);
+    }
+
+    if (!isPassword && tag === 'input') {
+      const itype = String(el.type ?? 'text').toLowerCase();
+      if ((itype === 'submit' || itype === 'button' || itype === 'reset') && el.value) {
+        return String(el.value).replace(/\s+/g, ' ').trim().slice(0, 120);
+      }
+    }
+
+    return String(el.placeholder || el.getAttribute?.('title') || el.name || el.id || '')
+      .replace(/\s+/g, ' ').trim().slice(0, 120);
   }
 
   #isInteractiveElement(el) {
@@ -407,6 +458,8 @@ export class AgentNativeChild extends JSWindowActorChild {
     const humanGate = this.#detectHumanGate(doc);
     const root = doc.body ?? doc.documentElement;
     const nodes = [];
+    const headings = [];
+    const labelBudget = { remaining: MAX_VISITED_DOM_NODES };
     let visited = 0;
     let truncated = false;
 
@@ -419,17 +472,20 @@ export class AgentNativeChild extends JSWindowActorChild {
           truncated = true;
           return;
         }
+        const tag = el.tagName?.toLowerCase() ?? '';
+        if ((tag === 'h1' || tag === 'h2' || tag === 'h3') && headings.length < 6) {
+          const htxt = collectBoundedText(el, 120, labelBudget);
+          if (htxt) headings.push({ level: Number(tag[1]), text: htxt });
+        }
         if (this.#isInteractiveElement(el)) {
           const state = this.#checkActionability(el);
           if (!state.hidden || includeHidden) {
             const ref = `@e${nodes.length + 1}`;
             this.#refToWeak.set(ref, new WeakRef(el));
-            const tag = el.tagName.toLowerCase();
             const role = inferRole(el, tag);
-            const label = (el.getAttribute?.('aria-label') || el.innerText || el.placeholder || el.name || el.id || '')
-              .replace(/\s+/g, ' ').trim().slice(0, 120);
             const inputType = tag === 'input' ? String(el.type ?? 'text').toLowerCase() : undefined;
             const isPassword = inputType === 'password';
+            const label = this.#computeAccessibleLabel(el, tag, isPassword, labelBudget);
             const href = tag === 'a' ? safeHref(el).slice(0, 200) : '';
 
             nodes.push({
@@ -481,6 +537,7 @@ export class AgentNativeChild extends JSWindowActorChild {
       title: (doc.title ?? '').trim(),
       url: doc.location?.href ?? '',
       humanGate,
+      headings,
       truncated,
       nodes,
       text,
@@ -576,15 +633,30 @@ export class AgentNativeChild extends JSWindowActorChild {
 
     const redactResponse = Boolean(_sensitiveStep || effectiveExpectedPassword || preCheck.livePassword);
 
-    if (action === 'click') {
+    const focusTarget = () => {
+      const hadDocFocus = Boolean(this.document.hasFocus?.());
+      const rootNode = typeof el.getRootNode === 'function' ? el.getRootNode() : this.document;
+      const wasActive = rootNode?.activeElement === el;
       el.focus();
+      // In background/unfocused Gecko tabs, el.focus() updates activeElement without dispatching
+      // synchronous focus/focusin events — dispatch them once so background tabs act like live tabs
+      // AND focus-handler security invariants are enforced consistently in background mode too.
+      if (!hadDocFocus && !wasActive && (rootNode?.activeElement === el || this.document.activeElement === el)) {
+        const FocusEv = this.contentWindow.FocusEvent ?? this.contentWindow.Event;
+        el.dispatchEvent(new FocusEv('focus', Cu.cloneInto({ bubbles: false, cancelable: false }, this.contentWindow)));
+        el.dispatchEvent(new FocusEv('focusin', Cu.cloneInto({ bubbles: true, cancelable: false }, this.contentWindow)));
+      }
+    };
+
+    if (action === 'click') {
+      focusTarget();
       const postFocus = verifyActionInvariants();
       if (!postFocus.ok) return postFocus;
       el.click();
       return { ok: true, ref, action };
     }
     if (action === 'fill') {
-      el.focus();
+      focusTarget();
       // Revalidate origin, full URL, connectivity, and password parity AFTER focus() handler runs!
       const postFocus = verifyActionInvariants();
       if (!postFocus.ok) return postFocus;
@@ -597,7 +669,8 @@ export class AgentNativeChild extends JSWindowActorChild {
       const evInit = Cu.cloneInto({ bubbles: true }, this.contentWindow);
       el.dispatchEvent(new this.contentWindow.Event('input', evInit));
       el.dispatchEvent(new this.contentWindow.Event('change', evInit));
-      return (redactResponse || postFocus.livePassword)
+      const postDispatchPassword = el.tagName?.toLowerCase() === 'input' && String(el.type ?? '').toLowerCase() === 'password';
+      return (redactResponse || postFocus.livePassword || postDispatchPassword)
         ? { ok: true, ref, action, redacted: true }
         : { ok: true, ref, action, value: writtenVal };
     }
@@ -611,7 +684,7 @@ export class AgentNativeChild extends JSWindowActorChild {
         const tag = el.tagName?.toLowerCase() ?? '';
         return { ok: false, code: 'INVALID_ACTION', error: `Action "select" requires a <select>/combobox control, not <${tag}>` };
       }
-      el.focus();
+      focusTarget();
       const postFocus = verifyActionInvariants();
       if (!postFocus.ok) return postFocus;
       if (postFocus.livePassword || !checkSelectControl()) {
@@ -626,7 +699,7 @@ export class AgentNativeChild extends JSWindowActorChild {
     if (action === 'check' || action === 'uncheck') {
       const desired = action === 'check';
       if (Boolean(el.checked) !== desired) {
-        el.focus();
+        focusTarget();
         const postFocus = verifyActionInvariants();
         if (!postFocus.ok) return postFocus;
         el.click();
@@ -635,13 +708,14 @@ export class AgentNativeChild extends JSWindowActorChild {
     }
     if (action === 'pressKey') {
       const keyName = String(key ?? 'Enter');
-      el.focus();
+      focusTarget();
       const postFocus = verifyActionInvariants();
       if (!postFocus.ok) return postFocus;
       const keyInit = Cu.cloneInto({ key: keyName, bubbles: true }, this.contentWindow);
       el.dispatchEvent(new this.contentWindow.KeyboardEvent('keydown', keyInit));
       el.dispatchEvent(new this.contentWindow.KeyboardEvent('keyup', keyInit));
-      return (redactResponse || postFocus.livePassword)
+      const postDispatchPassword = el.tagName?.toLowerCase() === 'input' && String(el.type ?? '').toLowerCase() === 'password';
+      return (redactResponse || postFocus.livePassword || postDispatchPassword)
         ? { ok: true, ref, action, redacted: true }
         : { ok: true, ref, action, key: keyName };
     }

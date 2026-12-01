@@ -579,7 +579,7 @@ async function handleRpc(req) {
     let result;
     switch (method) {
       case 'system.health':
-        result = { ok: true, protocolVersion: '1.2.0', engine: 'gecko-native-addon', devToolsAttached: false, cdpAttached: false, nativeConnected: Boolean(nativePort) };
+        result = { ok: true, protocolVersion: '1.3.0', engine: 'gecko-native-addon', devToolsAttached: false, cdpAttached: false, nativeConnected: Boolean(nativePort) };
         break;
       case 'system.memoryStats': {
         const [geckoMem, tabs] = await Promise.all([
@@ -646,20 +646,34 @@ async function handleRpc(req) {
         break;
       }
       case 'tabs.open': {
+        const targetUrl = params.url ?? 'about:blank';
+        const waitUntil = params.waitUntil ?? (/^https?:\/\//i.test(String(targetUrl)) ? 'load' : 'commit');
         const tab = await browser.tabs.create({
-          url: params.url ?? 'about:blank',
+          url: targetUrl,
           active: Boolean(params.active ?? false),
           ...(params.cookieStoreId ? { cookieStoreId: params.cookieStoreId } : {}),
         });
         tabLastActivity.set(tab.id, Date.now());
         await enforceMaxActiveTabs(tab.id);
-        result = { tabId: tab.id, windowId: tab.windowId, cookieStoreId: tab.cookieStoreId, active: tab.active, backgroundMode: !tab.active };
+        const loadState = await waitForTabReady(tab.id, targetUrl, waitUntil, params.timeoutMs);
+        const finalTab = await browser.tabs.get(tab.id).catch(() => tab);
+        result = {
+          tabId: tab.id,
+          windowId: finalTab.windowId,
+          url: finalTab.url ?? targetUrl,
+          cookieStoreId: finalTab.cookieStoreId,
+          active: finalTab.active,
+          backgroundMode: !finalTab.active,
+          loadStatus: loadState.status,
+        };
         break;
       }
       case 'tabs.openBackgroundWindow': {
+        const targetUrl = params.url ?? 'about:blank';
+        const waitUntil = params.waitUntil ?? (/^https?:\/\//i.test(String(targetUrl)) ? 'load' : 'commit');
         const prevWin = await browser.windows.getLastFocused().catch(() => null);
         const win = await browser.windows.create({
-          url: params.url ?? 'about:blank',
+          url: targetUrl,
           ...(params.cookieStoreId ? { cookieStoreId: params.cookieStoreId } : {}),
         });
         const updated = await browser.windows.update(win.id, { state: 'minimized' }).catch(() => win);
@@ -667,10 +681,14 @@ async function handleRpc(req) {
           await browser.windows.update(prevWin.id, { focused: true }).catch(() => {});
         }
         const firstTab = win.tabs?.[0];
-        if (firstTab?.id !== undefined) tabLastActivity.set(firstTab.id, Date.now());
+        if (firstTab?.id !== undefined) {
+          tabLastActivity.set(firstTab.id, Date.now());
+          await waitForTabReady(firstTab.id, targetUrl, waitUntil, params.timeoutMs);
+        }
         result = {
           windowId: win.id,
           tabId: firstTab?.id ?? null,
+          cookieStoreId: firstTab?.cookieStoreId ?? 'firefox-default',
           minimized: updated.state === 'minimized',
           focused: Boolean(updated.focused),
         };
@@ -682,9 +700,29 @@ async function handleRpc(req) {
         break;
       case 'tabs.navigate': {
         tabSnapshots.delete(params.tabId);
+        const waitUntil = params.waitUntil ?? (/^https?:\/\//i.test(String(params.url ?? '')) ? 'load' : 'commit');
+        const beforeTab = await browser.tabs.get(params.tabId).catch(() => null);
+        let isSameDocHashOnly = false;
+        try {
+          if (beforeTab?.url && params.url) {
+            const u1 = new URL(beforeTab.url);
+            const u2 = new URL(params.url);
+            isSameDocHashOnly = u1.origin === u2.origin && u1.pathname === u2.pathname && u1.search === u2.search && u1.hash !== u2.hash;
+          }
+        } catch {}
+        const waitPromise = isSameDocHashOnly
+          ? Promise.resolve({ loaded: true, status: 'commit' })
+          : waitForTabReady(params.tabId, params.url, waitUntil, params.timeoutMs, { expectNavigation: true });
         const updatedTab = await browser.tabs.update(params.tabId, { url: params.url });
+        const loadState = await waitPromise;
+        const finalTab = await browser.tabs.get(params.tabId).catch(() => updatedTab);
         tabLastActivity.set(params.tabId, Date.now());
-        result = { tabId: params.tabId, url: params.url, ...(updatedTab?.cookieStoreId ? { cookieStoreId: updatedTab.cookieStoreId } : {}) };
+        result = {
+          tabId: params.tabId,
+          url: finalTab?.url ?? params.url,
+          loadStatus: loadState.status,
+          ...(finalTab?.cookieStoreId ? { cookieStoreId: finalTab.cookieStoreId } : {}),
+        };
         break;
       }
       case 'tabs.handoffHuman':
@@ -872,7 +910,7 @@ async function handleRpc(req) {
         let restoredCount = 0;
         const skippedLocked = [];
         for (const item of saved) {
-          if (item.isLocked) {
+          if (String(item.name).startsWith('extensions.agentNative.') || item.isLocked) {
             skippedLocked.push(item.name);
             continue;
           }
@@ -936,7 +974,7 @@ async function handleRpc(req) {
         const encoder = new TextEncoder();
         const utf8Len = (obj) => encoder.encode(JSON.stringify(obj)).length;
         const buildEnv = (entries, nextIdx, measuredBytes) => ({
-          log: { version: '1.2', creator: { name: 'floorp-agent-native', version: '1.2.0' }, entries },
+          log: { version: '1.2', creator: { name: 'floorp-agent-native', version: '1.3.0' }, entries },
           pagination: {
             cursor,
             nextCursor: nextIdx < matched.length ? nextIdx : null,
@@ -1106,8 +1144,168 @@ function scheduleReconnect() {
   }, wait);
 }
 
-function connectNativeHost() {
+function waitForTabReady(tabId, targetUrl, waitUntil = 'load', timeoutMs = 15_000, options = {}) {
+  if (waitUntil === 'commit' || !/^https?:\/\//i.test(String(targetUrl ?? ''))) {
+    return Promise.resolve({ loaded: true, status: 'commit' });
+  }
+  const expectNavigation = Boolean(options.expectNavigation);
+  const maxWait = clampInt(timeoutMs, 15_000, 100, 30_000);
+  const hasWebNavCompleted = Boolean(browser.webNavigation?.onCompleted);
+  return new Promise((resolve) => {
+    let settled = false;
+    let sawNewNavigation = !expectNavigation;
+    let timer = null;
+
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      browser.tabs.onUpdated.removeListener(onUpdated);
+      browser.tabs.onRemoved.removeListener(onRemoved);
+      if (browser.webNavigation?.onCommitted) {
+        browser.webNavigation.onCommitted.removeListener(onCommitted);
+      }
+      if (browser.webNavigation?.onDOMContentLoaded) {
+        browser.webNavigation.onDOMContentLoaded.removeListener(onDcl);
+      }
+      if (browser.webNavigation?.onCompleted) {
+        browser.webNavigation.onCompleted.removeListener(onNavCompleted);
+      }
+      if (browser.webNavigation?.onErrorOccurred) {
+        browser.webNavigation.onErrorOccurred.removeListener(onNavErr);
+      }
+      resolve(outcome);
+    };
+
+    const onCommitted = (details) => {
+      if (details.tabId !== tabId || details.frameId !== 0) return;
+      sawNewNavigation = true;
+    };
+
+    const onDcl = (details) => {
+      if (details.tabId !== tabId || details.frameId !== 0) return;
+      sawNewNavigation = true;
+      if (waitUntil === 'domcontentloaded' && details.url && details.url !== 'about:blank') {
+        finish({ loaded: true, status: 'domcontentloaded', url: details.url });
+      }
+    };
+
+    // Prefer top-level webNavigation.onCompleted (frameId === 0) so we NEVER resolve prematurely
+    // on transient tabs.onUpdated status transitions before the new DOM finishes parsing!
+    const onNavCompleted = (details) => {
+      if (details.tabId !== tabId || details.frameId !== 0) return;
+      if (waitUntil === 'load' && sawNewNavigation && details.url && details.url !== 'about:blank') {
+        finish({ loaded: true, status: 'complete', url: details.url });
+      }
+    };
+
+    const onUpdated = (tid, info, tab) => {
+      if (tid !== tabId) return;
+      if (info.status === 'loading') {
+        sawNewNavigation = true;
+        return;
+      }
+      if (!hasWebNavCompleted && waitUntil === 'load' && info.status === 'complete' && sawNewNavigation && tab?.url && tab.url !== 'about:blank') {
+        finish({ loaded: true, status: 'complete', url: tab.url });
+      }
+    };
+
+    const onNavErr = (details) => {
+      if (details.tabId !== tabId || details.frameId !== 0) return;
+      // Gecko routinely emits NS_BINDING_ABORTED (2152398850) or errors for superseded about:blank
+      // transitions when tabs.update starts a new navigation; ignore those and wait for the real load!
+      if (!details.url || details.url === 'about:blank') return;
+      const errStr = String(details.error ?? '');
+      if (/2152398850|NS_BINDING_ABORTED|ABORT/i.test(errStr)) return;
+      finish({ loaded: false, status: 'error', error: errStr });
+    };
+
+    const onRemoved = (tid) => {
+      if (tid === tabId) finish({ loaded: false, status: 'closed' });
+    };
+
+    browser.tabs.onUpdated.addListener(onUpdated);
+    browser.tabs.onRemoved.addListener(onRemoved);
+    if (browser.webNavigation?.onCommitted) {
+      browser.webNavigation.onCommitted.addListener(onCommitted);
+    }
+    if (browser.webNavigation?.onDOMContentLoaded) {
+      browser.webNavigation.onDOMContentLoaded.addListener(onDcl);
+    }
+    if (browser.webNavigation?.onCompleted) {
+      browser.webNavigation.onCompleted.addListener(onNavCompleted);
+    }
+    if (browser.webNavigation?.onErrorOccurred) {
+      browser.webNavigation.onErrorOccurred.addListener(onNavErr);
+    }
+
+    timer = setTimeout(() => finish({ loaded: false, status: 'timeout' }), maxWait);
+
+    // Only check pre-completed state for newly created tabs (never for tabs.navigate reloads to the same URL!)
+    if (!expectNavigation) {
+      browser.tabs.get(tabId).then((t) => {
+        if (t && t.status === 'complete' && t.url && t.url !== 'about:blank') {
+          finish({ loaded: true, status: 'complete', url: t.url });
+        }
+      }).catch(() => {});
+    }
+  });
+}
+
+async function connectNativeHost() {
   try {
+    const useDirect = typeof browser.agentNative?.hasDirectHostConfig === 'function'
+      && await browser.agentNative.hasDirectHostConfig().catch(() => false);
+
+    if (useDirect) {
+      const port = {
+        isDirect: true,
+        postMessage(payload) {
+          browser.agentNative.postDirectHostMessage(payload).catch((err) => {
+            console.error('[floorp-agent-native] direct postMessage failed:', err);
+          });
+        },
+      };
+      nativePort = port;
+      const onDirectMsg = async (msg) => {
+        if (nativePort !== port) return;
+        reconnectDelayMs = 1000;
+        if (msg && typeof msg.method === 'string') {
+          const response = await handleRpc(msg);
+          safePostReply(port, response);
+          return;
+        }
+        if (msg && msg.id !== undefined && pendingSidebarCalls.has(msg.id)) {
+          const pending = pendingSidebarCalls.get(msg.id);
+          pendingSidebarCalls.delete(msg.id);
+          clearTimeout(pending.timer);
+          pending.resolve(msg);
+        }
+      };
+      const onDirectDisc = () => {
+        browser.agentNative.onDirectHostMessage.removeListener(onDirectMsg);
+        browser.agentNative.onDirectHostDisconnect.removeListener(onDirectDisc);
+        if (nativePort === port) nativePort = null;
+        for (const [id, pending] of pendingSidebarCalls.entries()) {
+          clearTimeout(pending.timer);
+          pending.resolve({ jsonrpc: '2.0', id, error: { code: -32050, message: 'Direct native host disconnected' } });
+        }
+        pendingSidebarCalls.clear();
+        scheduleReconnect();
+      };
+      // Register listeners BEFORE spawning direct host so zero early frames or disconnects can race!
+      browser.agentNative.onDirectHostMessage.addListener(onDirectMsg);
+      browser.agentNative.onDirectHostDisconnect.addListener(onDirectDisc);
+      try {
+        await browser.agentNative.connectDirectHost();
+      } catch (directErr) {
+        browser.agentNative.onDirectHostMessage.removeListener(onDirectMsg);
+        browser.agentNative.onDirectHostDisconnect.removeListener(onDirectDisc);
+        throw directErr;
+      }
+      return;
+    }
+
     const port = browser.runtime.connectNative(NATIVE_HOST_NAME);
     nativePort = port;
     port.onMessage.addListener(async (msg) => {

@@ -289,8 +289,14 @@ export class LiveNativeMessagingBridge {
         : normalizedParams;
 
       let timeoutOverrideMs = null;
-      if (check.method === METHODS.PAGE_WAIT_FOR) {
-        const waitMs = clampFiniteInt(forwardParams.timeoutMs, 5000, 50, 30_000, 'timeoutMs');
+      if (
+        check.method === METHODS.PAGE_WAIT_FOR
+        || check.method === METHODS.TABS_NAVIGATE
+        || check.method === METHODS.TABS_OPEN
+        || check.method === METHODS.TABS_OPEN_BG_WINDOW
+      ) {
+        const defaultWait = check.method === METHODS.PAGE_WAIT_FOR ? 5000 : 15_000;
+        const waitMs = clampFiniteInt(forwardParams.timeoutMs, defaultWait, 50, 30_000, 'timeoutMs');
         timeoutOverrideMs = Math.max(this.#timeoutMs, waitMs + 5000);
       }
 

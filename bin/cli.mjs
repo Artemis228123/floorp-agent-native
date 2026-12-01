@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { FloorpNativeRuntime } from '../host/browser-simulator.mjs';
 import { buildInstallPlan, stageInstallFiles } from '../host/installer.mjs';
 import { defaultIpcEndpoint, sendIpcRequest, startIpcDaemon } from '../host/ipc-server.mjs';
+import { discoverGeckoBinaries, launchGeckoBrowser } from '../host/launcher.mjs';
 import { LiveNativeMessagingBridge } from '../host/live-bridge.mjs';
 import { createMcpHandler } from '../host/mcp-server.mjs';
 import { ALL_CAPABILITIES, createCapabilityPolicy, SAFE_DEFAULT_CAPABILITIES } from '../protocol/capabilities.mjs';
@@ -40,7 +41,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const UI_DIR = path.join(REPO_ROOT, 'ui');
 
-const BOOLEAN_FLAGS = new Set(['json', 'no-open', 'allow-privileged', 'help']);
+const BOOLEAN_FLAGS = new Set(['json', 'no-open', 'allow-privileged', 'headless', 'help']);
 
 function parseArgs(argv) {
   const args = argv.slice(2);
@@ -593,6 +594,38 @@ async function main() {
     return;
   }
 
+  if (cmd === 'launch') {
+    const launched = await launchGeckoBrowser({
+      repoRoot: REPO_ROOT,
+      browser: typeof flags.browser === 'string' ? flags.browser : undefined,
+      binaryPath: typeof flags.binary === 'string' ? flags.binary : undefined,
+      profileDir: typeof flags.profile === 'string' ? flags.profile : undefined,
+      headless: Boolean(flags.headless),
+      session: typeof flags.session === 'string' ? flags.session : 'live',
+      allowPrivileged: Boolean(flags['allow-privileged']),
+      authToken,
+      routinesFile,
+    });
+    console.log(JSON.stringify({
+      ok: true,
+      binaryPath: launched.binaryPath,
+      profileDir: launched.profileDir,
+      endpoint: launched.endpoint,
+      session: launched.session,
+      headless: launched.headless,
+      pid: launched.pid,
+      authRequired: Boolean(launched.authToken),
+      health: launched.health,
+    }, null, 2));
+    const shutdown = async () => {
+      await launched.close();
+      process.exit(0);
+    };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+    return;
+  }
+
   if (cmd === 'soak') {
     const cycles = clampFiniteInt(flags.cycles, 500, 10, 50_000, 'cycles');
     const report = await runSoak(cycles);
@@ -602,6 +635,7 @@ async function main() {
 
   console.log([
     'Gecko Agent-Native CLI (Floorp & Firefox ESR)',
+    '  node bin/cli.mjs launch [--browser floorp] [--headless] [--session live] [--allow-privileged] Launch isolated live Gecko browser (zero registry)',
     '  node bin/cli.mjs serve [--port 0] [--connect <pipe>] [--routines-file <p>]    Control & Token-Savings Workbench',
     '  node bin/cli.mjs native-host [--session live] [--allow-privileged] [--routines-file <p>] Live Native Messaging <-> IPC broker',
     '  node bin/cli.mjs daemon [--session default] [--allow-privileged] [--routines-file <p>]   Warm local IPC daemon (offline simulator)',

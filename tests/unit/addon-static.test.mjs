@@ -27,11 +27,21 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
 
   const schema = JSON.parse(readFileSync(path.join(ROOT, 'addon', 'experiment', 'schema.json'), 'utf8'));
   const declaredFns = schema[0].functions.map(f => f.name);
+  const declaredEvents = (schema[0].events ?? []).map(e => e.name);
   const apiSource = readFileSync(path.join(ROOT, 'addon', 'experiment', 'api.js'), 'utf8');
   for (const fn of declaredFns) {
     assert.match(apiSource, new RegExp(`\\b${fn}\\s*:`), `api.js missing schema function ${fn}`);
   }
+  for (const ev of declaredEvents) {
+    assert.match(apiSource, new RegExp(`\\b${ev}\\s*:`), `api.js missing schema event ${ev}`);
+  }
   assert.match(apiSource, /resource:\/\/floorp-agent-native\//, 'api.js must register resource:// substitution for Fission child actors');
+  assert.match(apiSource, /safeForUntrustedWebProcess:\s*true/, 'api.js must set safeForUntrustedWebProcess: true for Gecko 152+ Fission webIsolated container tabs');
+  assert.match(apiSource, /ExtensionError/, 'api.js must wrap chrome errors in ExtensionError so Gecko does not mask messages');
+  assert.match(apiSource, /encodeUtf8Bytes/, 'api.js must provide sandbox-safe UTF-8 encoding (Cu.Sandbox lacks global TextEncoder)');
+  assert.match(apiSource, /PROTECTED_PREF_PREFIX\s*=\s*'extensions\.agentNative\.'/, 'api.js must protect extensions.agentNative.* prefs from RPC writes');
+  assert.match(apiSource, /\[REDACTED_CONTROL_PLANE_CONFIG\]/, 'api.js must redact directHostConfig from pref reads');
+  assert.match(apiSource, /Subprocess\.call/, 'api.js must support zero-registry direct native host via Subprocess.sys.mjs');
   assert.match(apiSource, /onShutdown\(\)/, 'api.js must clean up window actors and resource substitution onShutdown');
   assert.match(apiSource, /unregisterWindowActor/, 'api.js must unregister window actors');
   assert.match(apiSource, /Services\.prefs/, 'api.js must expose native Services.prefs');
@@ -58,6 +68,11 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(childActor, /didDestroy\(\)/, 'child actor must clean up on didDestroy');
   assert.match(childActor, /AbortController/, 'child actor must manage listener lifecycle via AbortController');
   assert.match(childActor, /shadowRoot/, 'child actor must support bounded open shadow DOM traversal');
+  assert.match(childActor, /topEl\.shadowRoot\.elementFromPoint/, 'child actor must pierce open shadow roots during elementFromPoint actionability checks');
+  assert.match(childActor, /#computeAccessibleLabel/, 'child actor must compute accessible labels across aria-labelledby and HTML <label for>');
+  assert.match(childActor, /el\.labels/, 'child actor must resolve HTML <label for> associations');
+  assert.match(childActor, /const focusTarget = \(\) =>/, 'child actor must dispatch synthetic focus/focusin in unfocused background Gecko tabs');
+  assert.match(childActor, /headings,/, 'child actor snapshot must include bounded headings for self-healing parity');
   assert.match(childActor, /AgentNative:WaitFor/, 'child actor must support event-driven AgentNative:WaitFor');
   assert.match(childActor, /resource:\/\/gre\/modules\/Timer\.sys\.mjs/, 'child actor waitFor must use privileged Timer.sys.mjs instead of content win.setTimeout');
   assert.match(childActor, /clearInterval, clearTimeout, setInterval, setTimeout/, 'child actor waitFor must import privileged interval + timeout timers');
@@ -104,6 +119,12 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(bgSource, /const fixedMarker = \(entry\) => \(\{[\s\S]{0,400}Number\.isSafeInteger\(entry\._tabId\) && entry\._tabId >= 0/, 'background.js fixedMarker must independently enforce safe non-negative tabId');
   assert.doesNotMatch(bgSource, /item\.byteSize/, 'background.js har.clear must sum item.bytes (never undefined item.byteSize)');
   assert.match(bgSource, /case 'page\.peekSnapshot':[\s\S]*?unavailable: true/, 'background.js page.peekSnapshot must stay passive on cold cache');
+  assert.match(bgSource, /function waitForTabReady/, 'background.js must wait for real HTTP tab load readiness');
+  assert.match(bgSource, /expectNavigation:\s*true/, 'background.js tabs.navigate must require a fresh navigation transition before resolving load');
+  assert.match(bgSource, /webNavigation\?\.onCompleted/, 'background.js waitForTabReady must use top-level webNavigation.onCompleted');
+  assert.match(bgSource, /NS_BINDING_ABORTED/, 'background.js waitForTabReady must ignore transient NS_BINDING_ABORTED/about:blank navigation errors');
+  assert.match(bgSource, /hasDirectHostConfig/, 'background.js must auto-select direct host transport when configured');
+  assert.match(bgSource, /extensions\.agentNative\./, 'background.js prefs.restore must skip protected control-plane prefs');
 
   const combined = `${apiSource}\n${childActor}\n${bgSource}`;
   assert.doesNotMatch(combined, /remote-debugging-port|DevToolsClient|CDPClient|solveCaptcha|bypassTurnstile/i);

@@ -15,13 +15,71 @@
  */
 
 const { AddonManager } = ChromeUtils.importESModule('resource://gre/modules/AddonManager.sys.mjs');
+const { ExtensionCommon } = ChromeUtils.importESModule('resource://gre/modules/ExtensionCommon.sys.mjs');
+const { ExtensionError } = ChromeUtils.importESModule('resource://gre/modules/ExtensionUtils.sys.mjs');
 const { FileUtils } = ChromeUtils.importESModule('resource://gre/modules/FileUtils.sys.mjs');
+const { Subprocess } = ChromeUtils.importESModule('resource://gre/modules/Subprocess.sys.mjs');
+const { setTimeout: geckoSetTimeout } = ChromeUtils.importESModule('resource://gre/modules/Timer.sys.mjs');
+
+function wrapExtAsync(fn) {
+  return async (...args) => {
+    try {
+      return await fn(...args);
+    } catch (err) {
+      if (err instanceof ExtensionError) throw err;
+      throw new ExtensionError(err?.message ?? String(err));
+    }
+  };
+}
 
 const ACTOR_NAME = 'AgentNative';
 const RESOURCE_HOST = 'floorp-agent-native';
+const PROTECTED_PREF_PREFIX = 'extensions.agentNative.';
 const ALLOWED_ADDON_DIRS_PREF = 'extensions.agentNative.allowedAddonDirs';
+const DIRECT_HOST_CONFIG_PREF = 'extensions.agentNative.directHostConfig';
+const MAX_DIRECT_READ_BYTES = 1024 * 1024;
+
+function encodeUtf8Bytes(str) {
+  if (typeof TextEncoder === 'function') {
+    return new TextEncoder().encode(str);
+  }
+  // Gecko ExtensionAPI Cu.Sandbox does not always expose global TextEncoder; encode UTF-8 directly
+  const bytes = [];
+  for (let i = 0; i < str.length; i++) {
+    let cp = str.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+      const lo = str.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        cp = ((cp - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+        i++;
+      } else {
+        cp = 0xfffd;
+      }
+    } else if (cp >= 0xd800 && cp <= 0xdfff) {
+      cp = 0xfffd;
+    }
+    if (cp <= 0x7f) {
+      bytes.push(cp);
+    } else if (cp <= 0x7ff) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp <= 0xffff) {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f),
+      );
+    }
+  }
+  return new Uint8Array(bytes);
+}
 
 function readPrefTyped(name) {
+  if (String(name) === DIRECT_HOST_CONFIG_PREF) {
+    return { exists: true, type: 'string', value: '[REDACTED_CONTROL_PLANE_CONFIG]', hasUserValue: true, isLocked: true };
+  }
   const type = Services.prefs.getPrefType(name);
   const hasUserValue = Services.prefs.prefHasUserValue(name);
   const isLocked = Services.prefs.prefIsLocked(name);
@@ -38,6 +96,9 @@ function readPrefTyped(name) {
 }
 
 function writePrefTyped(name, value) {
+  if (String(name).startsWith(PROTECTED_PREF_PREFIX)) {
+    throw new Error(`Refusing to modify protected control-plane preference "${name}" via RPC`);
+  }
   if (Services.prefs.prefIsLocked(name)) {
     throw new Error(`Preference "${name}" is locked by policy`);
   }
@@ -134,15 +195,149 @@ function validateAddonInstallPath(filePath, temporary) {
   return file;
 }
 
+function validateLocalRegularFile(filePath, label) {
+  if (typeof filePath !== 'string' || filePath.trim() === '' || filePath.includes('\0')) {
+    throw new Error(`${label} must be a non-empty local path without null bytes`);
+  }
+  const isWin = String(Services.appinfo?.OS ?? '') === 'WINNT';
+  if (/^(?:\\\\|\/\/)/.test(filePath)) {
+    throw new Error(`${label} must not be a UNC/network/device path`);
+  }
+  const isAbsoluteLocal = isWin ? /^[A-Za-z]:[\\/]/.test(filePath) : filePath.startsWith('/');
+  if (!isAbsoluteLocal) {
+    throw new Error(`${label} must be an absolute local path`);
+  }
+  const segments = isWin ? filePath.split(/[\\/]/) : filePath.split('/');
+  if (segments.includes('..')) {
+    throw new Error(`${label} must not contain parent-directory traversal ("..")`);
+  }
+  const file = new FileUtils.File(filePath);
+  file.normalize();
+  if (!file.exists() || !file.isFile() || file.isSymlink()) {
+    throw new Error(`${label} must reference an existing non-symlink regular file`);
+  }
+  return file;
+}
+
+function readDirectHostConfig() {
+  if (Services.prefs.getPrefType(DIRECT_HOST_CONFIG_PREF) !== Services.prefs.PREF_STRING) {
+    return null;
+  }
+  const raw = Services.prefs.getStringPref(DIRECT_HOST_CONFIG_PREF, '').trim();
+  if (!raw) return null;
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('directHostConfig pref must be a JSON object');
+  }
+  const nodeFile = validateLocalRegularFile(parsed.nodePath, 'directHostConfig.nodePath');
+  if (!/^node(?:\.exe)?$/i.test(nodeFile.leafName)) {
+    throw new Error('directHostConfig.nodePath must point to a node executable');
+  }
+  const cliFile = validateLocalRegularFile(parsed.cliPath, 'directHostConfig.cliPath');
+  if (!/cli\.mjs$/i.test(cliFile.leafName)) {
+    throw new Error('directHostConfig.cliPath must point to cli.mjs');
+  }
+  const session = String(parsed.session ?? 'live').trim();
+  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(session)) {
+    throw new Error('directHostConfig.session must be 1-64 safe identifier characters');
+  }
+  let routinesFile = null;
+  if (typeof parsed.routinesFile === 'string' && parsed.routinesFile.trim()) {
+    const rf = parsed.routinesFile.trim();
+    const isWin = String(Services.appinfo?.OS ?? '') === 'WINNT';
+    const isAbs = isWin ? /^[A-Za-z]:[\\/]/.test(rf) : rf.startsWith('/');
+    const segs = isWin ? rf.split(/[\\/]/) : rf.split('/');
+    if (rf.includes('\0') || /^(?:\\\\|\/\/)/.test(rf) || !isAbs || segs.includes('..')) {
+      throw new Error('directHostConfig.routinesFile must be an absolute local path without traversal');
+    }
+    routinesFile = rf;
+  }
+  const allowPrivileged = parsed.allowPrivileged === true;
+  return {
+    nodePath: nodeFile.path,
+    cliPath: cliFile.path,
+    workdir: cliFile.parent?.path ?? undefined,
+    session,
+    allowPrivileged,
+    routinesFile,
+  };
+}
+
 this.agentNative = class extends ExtensionAPI {
   #actorsRegistered = false;
   #resourceRegistered = false;
+  #directProc = null;
+  #directWriteQueue = [];
+  #directWriting = false;
+  #directMessageListeners = new Set();
+  #directDisconnectListeners = new Set();
 
   #getResourceHandler() {
     return Services.io.getProtocolHandler('resource').QueryInterface(Ci.nsIResProtocolHandler);
   }
 
+  #closeDirectHost(reason = 'Direct host closed', notify = true) {
+    const proc = this.#directProc;
+    this.#directProc = null;
+    this.#directWriteQueue = [];
+    this.#directWriting = false;
+    if (proc) {
+      try { proc.stdin.close().catch(() => {}); } catch {}
+      try { proc.kill(1500).catch(() => {}); } catch {}
+    }
+    if (notify) {
+      for (const fn of [...this.#directDisconnectListeners]) {
+        try { fn(reason); } catch {}
+      }
+    }
+  }
+
+  #startDirectReadLoop(proc) {
+    const readNext = async () => {
+      try {
+        while (this.#directProc === proc) {
+          const len = await proc.stdout.readUint32();
+          if (len === 0 || len > MAX_DIRECT_READ_BYTES) {
+            throw new Error(`Direct host message length ${len} out of bounds (1..${MAX_DIRECT_READ_BYTES})`);
+          }
+          const msg = await proc.stdout.readJSON(len);
+          if (this.#directProc !== proc) break;
+          for (const fn of [...this.#directMessageListeners]) {
+            try { fn(msg); } catch {}
+          }
+        }
+      } catch (err) {
+        if (this.#directProc === proc) {
+          this.#closeDirectHost(err?.message ?? 'Direct host EOF', true);
+        }
+      }
+    };
+    readNext();
+  }
+
+  #drainDirectWriteQueue(proc) {
+    if (this.#directWriting || this.#directProc !== proc || this.#directWriteQueue.length === 0) return;
+    this.#directWriting = true;
+    const payloadBuf = this.#directWriteQueue.shift();
+    const headerBuf = Uint32Array.of(payloadBuf.byteLength).buffer;
+    Promise.all([
+      proc.stdin.write(headerBuf),
+      proc.stdin.write(payloadBuf),
+    ])
+      .then(() => {
+        this.#directWriting = false;
+        this.#drainDirectWriteQueue(proc);
+      })
+      .catch((err) => {
+        this.#directWriting = false;
+        if (this.#directProc === proc) {
+          this.#closeDirectHost(err?.message ?? 'Direct host write failed', true);
+        }
+      });
+  }
+
   #ensureUnregistered() {
+    this.#closeDirectHost('Extension shutdown', false);
     if (this.#actorsRegistered) {
       try {
         ChromeUtils.unregisterWindowActor(ACTOR_NAME);
@@ -177,8 +372,7 @@ this.agentNative = class extends ExtensionAPI {
       return tab.nativeTab;
     };
 
-    return {
-      agentNative: {
+    const api = {
         registerActors: async () => {
           if (this.#actorsRegistered) return { ok: true, alreadyRegistered: true };
           // Register resource:// mapping so Fission content processes can load unpacked actors cleanly
@@ -200,6 +394,7 @@ this.agentNative = class extends ExtensionAPI {
             },
             allFrames: false,
             matches: ['http://*/*', 'https://*/*', 'file://*/*'],
+            safeForUntrustedWebProcess: true,
           });
           this.#actorsRegistered = true;
           return { ok: true, alreadyRegistered: false };
@@ -211,14 +406,29 @@ this.agentNative = class extends ExtensionAPI {
         },
 
         queryTabActor: async (tabId, messageName, payload = {}) => {
-          const nativeTab = getNativeTab(tabId);
-          const browser = nativeTab.linkedBrowser;
-          const windowGlobal = browser?.browsingContext?.currentWindowGlobal;
-          if (!windowGlobal) {
-            throw new Error(`Tab ${tabId} has no active WindowGlobal (may be discarded or loading)`);
+          const isReadOnlyQuery = messageName === 'AgentNative:Read'
+            || messageName === 'AgentNative:Snapshot'
+            || messageName === 'AgentNative:RawHtml';
+          const runOnce = async () => {
+            const nativeTab = getNativeTab(tabId);
+            const browser = nativeTab.linkedBrowser;
+            const windowGlobal = browser?.browsingContext?.currentWindowGlobal;
+            if (!windowGlobal) {
+              throw new Error(`Tab ${tabId} has no active WindowGlobal (may be discarded or loading)`);
+            }
+            const actor = windowGlobal.getActor(ACTOR_NAME);
+            return actor.sendQuery(messageName, payload);
+          };
+          try {
+            return await runOnce();
+          } catch (err) {
+            // Retry idempotent read-only queries ONCE if a live page swapped WindowGlobal mid-flight
+            if (isReadOnlyQuery && /destroyed before query|Actor .* destroyed/i.test(String(err?.message ?? ''))) {
+              await new Promise(r => geckoSetTimeout(r, 120));
+              return await runOnce();
+            }
+            throw err;
           }
-          const actor = windowGlobal.getActor(ACTOR_NAME);
-          return actor.sendQuery(messageName, payload);
         },
 
         getPref: async (name) => ({ name, ...readPrefTyped(name) }),
@@ -315,12 +525,97 @@ this.agentNative = class extends ExtensionAPI {
           };
           return {
             residentFastBytes: mgr ? safeRead(() => mgr.residentFast) : null,
+            residentUniqueBytes: mgr ? safeRead(() => mgr.residentUnique) : null,
+            heapAllocatedBytes: mgr ? safeRead(() => mgr.heapAllocated) : null,
             jsGcHeapBytes: mgr ? safeRead(() => mgr.jsMainRuntimeGCHeap) : null,
             actorsRegistered: this.#actorsRegistered,
             resourceHost: this.#resourceRegistered ? RESOURCE_HOST : null,
           };
         },
-      },
+
+        hasDirectHostConfig: async () => {
+          try {
+            return Boolean(readDirectHostConfig());
+          } catch {
+            return false;
+          }
+        },
+
+        connectDirectHost: async () => {
+          const cfg = readDirectHostConfig();
+          if (!cfg) {
+            throw new Error(`No ${DIRECT_HOST_CONFIG_PREF} configured`);
+          }
+          this.#closeDirectHost('Reconnecting direct host', false);
+          const args = [cfg.cliPath, 'native-host', '--session', cfg.session];
+          if (cfg.allowPrivileged) args.push('--allow-privileged');
+          if (cfg.routinesFile) args.push('--routines-file', cfg.routinesFile);
+          // Auth token (if any) is inherited strictly via FLOORP_AGENT_TOKEN env var (never written to prefs/argv!)
+          const proc = await Subprocess.call({
+            command: cfg.nodePath,
+            arguments: args,
+            workdir: cfg.workdir,
+            environmentAppend: true,
+            stderr: 'pipe',
+          });
+          this.#directProc = proc;
+          this.#startDirectReadLoop(proc);
+          // Drain stderr asynchronously so child stderr pipe can never block
+          (async () => {
+            try {
+              while (true) {
+                const chunk = await proc.stderr.readString();
+                if (!chunk) break;
+              }
+            } catch {}
+          })();
+          return { connected: true, pid: proc.pid ?? null, session: cfg.session };
+        },
+
+        postDirectHostMessage: async (message) => {
+          const proc = this.#directProc;
+          if (!proc) throw new Error('Direct native host is not connected');
+          const u8 = encodeUtf8Bytes(JSON.stringify(message));
+          const encoded = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+            ? u8.buffer
+            : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+          if (encoded.byteLength > MAX_DIRECT_READ_BYTES) {
+            throw new Error(`Direct host message (${encoded.byteLength}B) exceeds 1 MiB cap`);
+          }
+          this.#directWriteQueue.push(encoded);
+          this.#drainDirectWriteQueue(proc);
+          return { queued: true };
+        },
+
+        disconnectDirectHost: async () => {
+          this.#closeDirectHost('Disconnected by add-on', false);
+          return { disconnected: true };
+        },
+
+        onDirectHostMessage: new ExtensionCommon.EventManager({
+          context,
+          name: 'agentNative.onDirectHostMessage',
+          register: (fire) => {
+            const cb = (msg) => fire.async(msg);
+            this.#directMessageListeners.add(cb);
+            return () => this.#directMessageListeners.delete(cb);
+          },
+        }).api(),
+
+        onDirectHostDisconnect: new ExtensionCommon.EventManager({
+          context,
+          name: 'agentNative.onDirectHostDisconnect',
+          register: (fire) => {
+            const cb = (reason) => fire.async(reason);
+            this.#directDisconnectListeners.add(cb);
+            return () => this.#directDisconnectListeners.delete(cb);
+          },
+        }).api(),
     };
+    const wrapped = {};
+    for (const [k, v] of Object.entries(api)) {
+      wrapped[k] = typeof v === 'function' ? wrapExtAsync(v) : v;
+    }
+    return { agentNative: wrapped };
   }
 };
