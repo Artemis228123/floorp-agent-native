@@ -7,13 +7,17 @@
  */
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { buildXpiBuffer, discoverGeckoBinaries, launchGeckoBrowser } from '../../host/launcher.mjs';
 import { ERROR_CODES, METHODS } from '../../protocol/schema.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 function startRealWebAppServer() {
   return new Promise((resolve) => {
@@ -210,12 +214,14 @@ test('REAL WORLD LIVE GECKO E2E: live HTTPS websites, Shadow DOM, pixel occlusio
   t.after(() => app.close());
 
   const tmpAddonDir = mkdtempSync(path.join(tmpdir(), 'floorp-e2e-addons-'));
+  const outsideAddonDir = mkdtempSync(path.join(tmpdir(), 'floorp-e2e-outside-'));
   t.after(() => rmSync(tmpAddonDir, { recursive: true, force: true }));
+  t.after(() => rmSync(outsideAddonDir, { recursive: true, force: true }));
 
-  // Build a real tiny dummy WebExtension .xpi inside allowedAddonDirs to test live AddonManager lifecycle!
+  // Build a real tiny dummy WebExtension .xpi inside allowedAddonDirs AND one outside to prove live allowlist refusal!
   const dummyAddonId = 'dummy-e2e@floorp.local';
   const dummyXpiPath = path.join(tmpAddonDir, `${dummyAddonId}.xpi`);
-  writeFileSync(dummyXpiPath, buildXpiBuffer([
+  const dummyXpiBuf = buildXpiBuffer([
     {
       rel: 'manifest.json',
       data: JSON.stringify({
@@ -225,7 +231,10 @@ test('REAL WORLD LIVE GECKO E2E: live HTTPS websites, Shadow DOM, pixel occlusio
         browser_specific_settings: { gecko: { id: dummyAddonId } },
       }),
     },
-  ]));
+  ]);
+  writeFileSync(dummyXpiPath, dummyXpiBuf);
+  const outsideXpiPath = path.join(outsideAddonDir, 'outside-allowlist.xpi');
+  writeFileSync(outsideXpiPath, dummyXpiBuf);
 
   const browser = await launchGeckoBrowser({
     headless: true,
@@ -235,12 +244,23 @@ test('REAL WORLD LIVE GECKO E2E: live HTTPS websites, Shadow DOM, pixel occlusio
   });
   t.after(() => browser.close());
 
-  // 1. Live Health & Real Gecko Add-on Verification
+  // 1. Live Health, Real Browser Product/Version, Nonce Binding & Separate-Process Authenticated CLI RPC!
   assert.equal(browser.health.ok, true);
   assert.equal(browser.health.engine, 'gecko-native-addon');
   assert.equal(browser.health.devToolsAttached, false);
   assert.equal(browser.health.cdpAttached, false);
   assert.equal(browser.health.nativeConnected, true);
+  assert.equal(browser.health.launchNonce, browser.launchNonce, 'live Gecko health must echo exact per-launch nonce');
+  assert.ok(browser.health.browserName && browser.health.platformVersion, 'live Gecko health must expose real product & Gecko platformVersion');
+
+  const cliRpcOut = execFileSync(
+    process.execPath,
+    [path.join(REPO_ROOT, 'bin', 'cli.mjs'), 'rpc', 'system.health', '{}', '--session', browser.session],
+    { env: { ...process.env, FLOORP_AGENT_TOKEN: browser.authToken }, encoding: 'utf8' },
+  );
+  const cliRpcParsed = JSON.parse(cliRpcOut);
+  assert.equal(cliRpcParsed.result?.ok, true, 'separate-process CLI rpc with FLOORP_AGENT_TOKEN env must authenticate cleanly');
+  assert.equal(cliRpcParsed.result?.launchNonce, browser.launchNonce);
 
   // 2. Real Live Public HTTPS Websites (Wikipedia + Hacker News) + Real StreamFilter HAR Capture!
   const wikiTab = await browser.invoke(METHODS.TABS_OPEN, {
@@ -283,6 +303,11 @@ test('REAL WORLD LIVE GECKO E2E: live HTTPS websites, Shadow DOM, pixel occlusio
     cookieStoreId: 'firefox-container-1',
     waitUntil: 'load',
   });
+  // Verify real StreamFilter response-body capture on our deterministic local /spa fixture (independent of external network)
+  const spaHar = await browser.invoke(METHODS.HAR_EXPORT, { tabId: spaTab.tabId, scrubSecrets: true });
+  const spaHarEntry = spaHar.log.entries.find(e => String(e.request?.url ?? '').endsWith('/spa'));
+  assert.ok(spaHarEntry, 'local /spa request must be captured in live Gecko HAR ring buffer');
+  assert.match(String(spaHarEntry.response?.content?.text ?? ''), /Operations Console/, 'live Gecko StreamFilter must capture actual HTML response body');
   const spaSnap1 = await browser.invoke(METHODS.PAGE_SNAPSHOT, { tabId: spaTab.tabId, maxNodes: 80 });
   const emailNode = spaSnap1.nodes.find(n => n.name === 'email');
   const pwNode = spaSnap1.nodes.find(n => n.name === 'passphrase');
@@ -341,7 +366,6 @@ test('REAL WORLD LIVE GECKO E2E: live HTTPS websites, Shadow DOM, pixel occlusio
   const atkSnap = await browser.invoke(METHODS.PAGE_SNAPSHOT, { tabId: atkTab.tabId });
   const flipNode = atkSnap.nodes.find(n => n.label === 'Flip To Password');
   const hijackNode = atkSnap.nodes.find(n => n.label === 'Route Hijack Password');
-  const mutateNode = atkSnap.nodes.find(n => n.label === 'Mutate On Change');
 
   await assert.rejects(
     browser.invoke(METHODS.PAGE_ACT, { tabId: atkTab.tabId, ref: flipNode.ref, action: 'fill', value: 'should-not-write', expectedVersion: atkSnap.snapshotVersion }),
@@ -482,8 +506,8 @@ test('REAL WORLD LIVE GECKO E2E: live HTTPS websites, Shadow DOM, pixel occlusio
   await browser.invoke(METHODS.ADDONS_SET_ENABLED, { addonId: dummyAddonId, enabled: false });
   await browser.invoke(METHODS.ADDONS_UNINSTALL, { addonId: dummyAddonId });
   await assert.rejects(
-    browser.invoke(METHODS.ADDONS_INSTALL, { filePath: path.join(tmpdir(), 'outside-allowlist.xpi'), temporary: true }),
-    /does not exist|outside operator-configured allowedAddonDirs/i,
+    browser.invoke(METHODS.ADDONS_INSTALL, { filePath: outsideXpiPath, temporary: true }),
+    /outside operator-configured allowedAddonDirs/i,
   );
 
   // 8. Real Live Gecko Memory Soak (25 real tab open -> read -> snapshot -> act -> close cycles!)
@@ -514,10 +538,14 @@ test('REAL WORLD LIVE GECKO E2E: live HTTPS websites, Shadow DOM, pixel occlusio
   console.log(JSON.stringify({
     realGeckoE2eSummary: {
       binary: browser.binaryPath,
+      browserName: browser.health.browserName,
+      browserVersion: browser.health.browserVersion,
+      platformVersion: browser.health.platformVersion,
       wikiRawChars: wikiRaw.html.length,
       wikiReadChars: wikiRead.markdown.length,
       wikiSnapNodes: wikiSnap.nodes.length,
       wikiHarEntries: wikiHar.log.entries.length,
+      spaStreamFilterCaptured: Boolean(spaHarEntry?.response?.content?.text?.includes('Operations Console')),
       hnSnapNodes: hnSnap.nodes.length,
       soakCycles: 25,
       geckoResidentStartMiB: startMiB,

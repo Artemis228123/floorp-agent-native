@@ -1,23 +1,43 @@
 /**
  * Zero-Dependency Isolated Gecko Browser Launcher (Floorp & Firefox ESR / Dev / Nightly).
  *
- * Features:
- *  - Pure Node.js v24 Store-mode ZIP/XPI packager (zero npm packages, zero external zip tools)
+ * Security & Lifecycle Guarantees:
+ *  - Pure Node.js v24 Store-mode ZIP/XPI packager with traversal, backslash, and duplicate-entry rejection
  *  - Auto-discovers Floorp, Firefox Unbranded ESR, Firefox Developer Edition, or Nightly
- *  - Never mutates standard user profile directories or the Windows Registry
- *  - Passes session `authToken` strictly via inherited `FLOORP_AGENT_TOKEN` env var (never written to user.js/prefs.js)
- *  - Polls live `system.health` over the authenticated Named Pipe / 0600 Unix Socket until Gecko responds
- *  - Cleanly shuts down the browser process tree and cleans up ephemeral profiles on `close()`
+ *  - Refuses primary browser profile roots even through missing descendants under ancestor symlinks/junctions
+ *  - Writes `user.js` and `.xpi` atomically without following symlinks (`O_CREAT|O_EXCL|O_NOFOLLOW` + `lstatSync`)
+ *  - Serializes `extensions.agentNative.allowedAddonDirs` as a JSON array (immune to ';' in directory paths)
+ *  - Never transmits `authToken` until an occupied-endpoint precheck passes AND our own spawned `native-host`
+ *    writes an owner-private `O_CREAT|O_EXCL` `0o600` readiness handshake bound to a per-launch `launchNonce`
+ *  - Verifies `system.health` echoes the exact `launchNonce` before returning success
+ *  - Memoized idempotent `close()` terminates the entire process tree (`taskkill /T /F` on Windows; owned
+ *    process group `-pid` `SIGTERM` -> `SIGKILL` awaiting termination on POSIX) and cleans ephemeral dirs on every path
  */
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { METHODS } from '../protocol/schema.mjs';
-import { defaultIpcEndpoint, sendIpcRequest } from './ipc-server.mjs';
+import { defaultIpcEndpoint, probeEndpointOccupied, sendIpcRequest } from './ipc-server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..');
@@ -32,7 +52,7 @@ for (let i = 0; i < 256; i++) {
   CRC_TABLE[i] = c >>> 0;
 }
 
-function crc32(buf) {
+export function crc32(buf) {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
     c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
@@ -40,13 +60,38 @@ function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+function validateAndNormalizeZipEntryName(rawName, fromFilesystem = false) {
+  const str = String(rawName ?? '');
+  if (!str || str.includes('\0')) {
+    throw new Error(`Invalid ZIP entry name: "${str}"`);
+  }
+  if (!fromFilesystem && str.includes('\\')) {
+    throw new Error(`ZIP entry name must use forward slashes (backslashes forbidden): "${str}"`);
+  }
+  if (fromFilesystem && process.platform !== 'win32' && str.includes('\\')) {
+    throw new Error(`Refusing to package Unix filename containing literal backslash into XPI: "${str}"`);
+  }
+  const normalized = fromFilesystem && process.platform === 'win32' ? str.replace(/\\/g, '/') : str;
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized) || normalized.endsWith('/')) {
+    throw new Error(`ZIP entry name must be a relative file path: "${str}"`);
+  }
+  const segs = normalized.split('/');
+  if (segs.some(s => !s || s === '.' || s === '..')) {
+    throw new Error(`ZIP entry name contains empty or traversal segment: "${str}"`);
+  }
+  return normalized;
+}
+
 function collectFilesRecursive(rootDir, curDir = rootDir, out = []) {
   for (const entry of readdirSync(curDir, { withFileTypes: true })) {
+    if (process.platform !== 'win32' && entry.name.includes('\\')) {
+      throw new Error(`Refusing to package Unix filename containing literal backslash: "${entry.name}"`);
+    }
     const full = path.join(curDir, entry.name);
     if (entry.isDirectory()) {
       collectFilesRecursive(rootDir, full, out);
     } else if (entry.isFile()) {
-      const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+      const rel = validateAndNormalizeZipEntryName(path.relative(rootDir, full), true);
       out.push({ full, rel });
     }
   }
@@ -61,9 +106,17 @@ export function buildXpiBuffer(sourceDirOrEntries) {
   const entries = typeof sourceDirOrEntries === 'string'
     ? collectFilesRecursive(sourceDirOrEntries).map(({ full, rel }) => ({ rel, data: readFileSync(full) }))
     : sourceDirOrEntries.map(({ rel, data }) => ({
-        rel: String(rel).replace(/\\/g, '/'),
+        rel: validateAndNormalizeZipEntryName(rel, false),
         data: Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8'),
       }));
+
+  const seenNames = new Set();
+  for (const { rel } of entries) {
+    if (seenNames.has(rel)) {
+      throw new Error(`Duplicate ZIP entry name in XPI archive: "${rel}"`);
+    }
+    seenNames.add(rel);
+  }
 
   const localParts = [];
   const centralParts = [];
@@ -167,16 +220,40 @@ export function discoverGeckoBinaries() {
   });
 }
 
-export function assertNotPrimaryProfileDir(profileDir) {
-  let resolved = path.resolve(profileDir);
-  if (existsSync(resolved)) {
+/**
+ * Resolve `targetPath` by walking up to the nearest existing ancestor, resolving that ancestor
+ * through `realpathSync` (failing closed on resolution errors), and re-appending missing segments.
+ */
+function resolvePathWithNearestAncestor(targetPath) {
+  const abs = path.resolve(String(targetPath));
+  const missing = [];
+  let cur = abs;
+  while (true) {
     try {
-      resolved = realpathSync(resolved);
-    } catch {
-      // Fall back to lexical resolution if realpath fails
+      lstatSync(cur);
+      const realBase = realpathSync(cur);
+      return missing.length > 0 ? path.join(realBase, ...missing.reverse()) : realBase;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        throw new Error(`Failed to verify canonical profile path "${targetPath}": ${err.message}`);
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        throw new Error(`Unable to find an existing ancestor for profile path "${targetPath}"`);
+      }
+      missing.push(path.basename(cur));
+      cur = parent;
     }
   }
-  const norm = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function assertNotPrimaryProfileDir(profileDir) {
+  const lexical = path.resolve(String(profileDir));
+  const canonical = resolvePathWithNearestAncestor(lexical);
+  const candidates = [
+    process.platform === 'win32' ? lexical.toLowerCase() : lexical,
+    process.platform === 'win32' ? canonical.toLowerCase() : canonical,
+  ];
   const protectedRoots = [];
   if (process.platform === 'win32' && process.env.APPDATA) {
     protectedRoots.push(
@@ -192,15 +269,107 @@ export function assertNotPrimaryProfileDir(profileDir) {
     path.join(home, 'Library', 'Application Support', 'Floorp', 'Profiles'),
   );
   for (const root of protectedRoots) {
-    let resolvedRoot = path.resolve(root);
-    if (existsSync(resolvedRoot)) {
-      try { resolvedRoot = realpathSync(resolvedRoot); } catch {}
+    const rootLex = path.resolve(root);
+    const rootVariants = [rootLex];
+    if (existsSync(rootLex)) {
+      try {
+        rootVariants.push(realpathSync(rootLex));
+      } catch {
+        // Keep lexical variant
+      }
     }
-    const base = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
-    if (norm === base || norm.startsWith(`${base}${path.sep}`)) {
-      throw new Error(`Refusing to launch directly inside primary browser profile root "${root}"; pass an isolated directory instead`);
+    for (const rv of rootVariants) {
+      const base = process.platform === 'win32' ? rv.toLowerCase() : rv;
+      for (const norm of candidates) {
+        if (norm === base || norm.startsWith(`${base}${path.sep}`)) {
+          throw new Error(`Refusing to launch directly inside primary browser profile root "${root}"; pass an isolated directory instead`);
+        }
+      }
     }
   }
+}
+
+function ensureRealDirectoryNoSymlink(dirPath, label) {
+  let exists = false;
+  try {
+    const st = lstatSync(dirPath);
+    exists = true;
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`${label} must be a real directory (symlinks and files are forbidden): ${dirPath}`);
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (!exists) {
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    const st = lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`${label} could not be verified as a real directory: ${dirPath}`);
+    }
+  }
+}
+
+function writeFileNoFollowAtomic(dirPath, filename, content, mode = 0o600) {
+  ensureRealDirectoryNoSymlink(dirPath, 'Target directory');
+  const dest = path.join(dirPath, filename);
+  try {
+    const st = lstatSync(dest);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`Refusing to overwrite symlink or non-regular file: ${dest}`);
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+
+  const tmpName = `.${filename}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+  const tmpPath = path.join(dirPath, tmpName);
+  const openFlags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+  let fd = null;
+  try {
+    fd = openSync(tmpPath, openFlags, mode);
+    let written = 0;
+    while (written < buf.length) {
+      written += writeSync(fd, buf, written, buf.length - written);
+    }
+    closeSync(fd);
+    fd = null;
+    // Re-check destination immediately prior to atomic replace
+    try {
+      const stAfter = lstatSync(dest);
+      if (stAfter.isSymbolicLink() || !stAfter.isFile()) {
+        throw new Error(`Refusing to replace symlink or non-regular file: ${dest}`);
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    renameSync(tmpPath, dest);
+  } catch (err) {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
+    try { rmSync(tmpPath, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+function validateAllowedAddonDirsOption(dirs) {
+  if (!Array.isArray(dirs)) return [];
+  const out = [];
+  for (const raw of dirs) {
+    if (typeof raw !== 'string' || !raw.trim() || raw.includes('\0')) {
+      throw new Error('Each allowedAddonDirs entry must be a non-empty local path without null bytes');
+    }
+    if (/^(?:\\\\|\/\/)/.test(raw)) {
+      throw new Error('allowedAddonDirs must not contain UNC/network/device paths');
+    }
+    const segs = process.platform === 'win32' ? raw.split(/[\\/]/) : raw.split('/');
+    if (segs.includes('..')) {
+      throw new Error('allowedAddonDirs entries must not contain parent-directory traversal ("..")');
+    }
+    out.push(path.resolve(raw));
+  }
+  return out;
 }
 
 export async function launchGeckoBrowser(options = {}) {
@@ -222,16 +391,22 @@ export async function launchGeckoBrowser(options = {}) {
     }
     binaryPath = match.path;
   }
-  if (!existsSync(binaryPath)) {
+  let binStat;
+  try {
+    binStat = statSync(binaryPath);
+  } catch {
     throw new Error(`Gecko binary not found: ${binaryPath}`);
   }
-
-  const ephemeralProfile = !options.profileDir;
-  const profileDir = ephemeralProfile
-    ? mkdtempSync(path.join(tmpdir(), 'floorp-agent-profile-'))
-    : path.resolve(String(options.profileDir));
-  assertNotPrimaryProfileDir(profileDir);
-  mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  if (!binStat.isFile()) {
+    throw new Error(`Gecko binary path is not a regular file: ${binaryPath}`);
+  }
+  if (process.platform !== 'win32') {
+    try {
+      accessSync(binaryPath, fsConstants.X_OK);
+    } catch {
+      throw new Error(`Gecko binary is not executable: ${binaryPath}`);
+    }
+  }
 
   const session = String(options.session ?? `live-${process.pid}-${randomBytes(4).toString('hex')}`)
     .replace(/[^a-zA-Z0-9._-]/g, '-')
@@ -243,157 +418,263 @@ export async function launchGeckoBrowser(options = {}) {
   const headless = options.headless !== false;
   const allowPrivileged = options.allowPrivileged === true;
   const routinesFile = options.routinesFile ? path.resolve(String(options.routinesFile)) : null;
-  const allowedAddonDirs = Array.isArray(options.allowedAddonDirs) ? options.allowedAddonDirs.map(d => path.resolve(String(d))) : [];
+  const allowedAddonDirs = validateAllowedAddonDirsOption(options.allowedAddonDirs);
 
-  // Package addon/ into isolated profile extensions/ directory (zero registry edits!)
-  const extDir = path.join(profileDir, 'extensions');
-  mkdirSync(extDir, { recursive: true, mode: 0o700 });
-  const xpiPath = path.join(extDir, 'agent-native@floorp.local.xpi');
-  writeFileSync(xpiPath, buildXpiBuffer(addonDir));
+  // Pre-launch zero-credential occupied-endpoint check: NEVER transmit authToken to an existing server!
+  if (await probeEndpointOccupied(endpoint, 300)) {
+    const err = new Error(`IPC endpoint "${endpoint}" is already occupied by another process; use a unique --session or stop the existing host`);
+    err.code = 'EADDRINUSE';
+    throw err;
+  }
 
-  // Write directHostConfig (NO authToken stored on disk — passed strictly via env.FLOORP_AGENT_TOKEN!)
-  const directConfig = {
-    nodePath: process.execPath,
-    cliPath,
-    session,
-    allowPrivileged,
-    ...(routinesFile ? { routinesFile } : {}),
-  };
+  const ephemeralProfile = !options.profileDir;
+  let profileDir = null;
+  let readyDir = null;
+  let proc = null;
+  let procExited = false;
+  let exitResolve = () => {};
+  const exitWaitPromise = new Promise((r) => { exitResolve = r; });
+  const exitCallbacks = new Set();
+  let closePromise = null;
 
-  const userJsLines = [
-    'user_pref("extensions.experiments.enabled", true);',
-    'user_pref("xpinstall.signatures.required", false);',
-    'user_pref("extensions.autoDisableScopes", 0);',
-    'user_pref("extensions.enabledScopes", 15);',
-    'user_pref("extensions.startupScanScopes", 15);',
-    'user_pref("privacy.userContext.enabled", true);',
-    'user_pref("privacy.userContext.ui.enabled", true);',
-    'user_pref("browser.tabs.unloadOnLowMemory", true);',
-    'user_pref("browser.shell.checkDefaultBrowser", false);',
-    'user_pref("browser.startup.page", 0);',
-    'user_pref("browser.startup.homepage_override.mstone", "ignore");',
-    'user_pref("datareporting.policy.firstRunURL", "");',
-    'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);',
-    'user_pref("browser.aboutwelcome.enabled", false);',
-    'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);',
-    'user_pref("dom.disable_open_during_load", false);',
-    `user_pref("extensions.agentNative.directHostConfig", ${JSON.stringify(JSON.stringify(directConfig))});`,
-    ...(allowedAddonDirs.length > 0
-      ? [`user_pref("extensions.agentNative.allowedAddonDirs", ${JSON.stringify(allowedAddonDirs.join(';'))});`]
-      : []),
-  ];
-  writeFileSync(path.join(profileDir, 'user.js'), `${userJsLines.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
-
-  const args = ['-no-remote', '-profile', profileDir];
-  if (headless) args.push('-headless');
-  args.push('about:blank');
-
-  const childEnv = { ...process.env };
-  if (authToken) childEnv.FLOORP_AGENT_TOKEN = authToken;
-  else delete childEnv.FLOORP_AGENT_TOKEN;
-
-  const proc = spawn(binaryPath, args, {
-    env: childEnv,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: headless,
-  });
-
-  const logs = [];
-  const pushLog = (chunk) => {
-    const str = chunk.toString('utf8');
-    if (logs.length < 200) logs.push(str);
-  };
-  proc.stdout?.on('data', pushLog);
-  proc.stderr?.on('data', pushLog);
-
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    if (proc.exitCode === null && !proc.killed) {
-      if (process.platform === 'win32' && proc.pid) {
-        // Kill entire Gecko process tree cleanly (parent + Fission content + native-host child)
-        try {
-          execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
-        } catch {
-          try { proc.kill('SIGKILL'); } catch {}
+  const close = () => {
+    if (closePromise) return closePromise;
+    closePromise = (async () => {
+      if (proc && proc.pid) {
+        if (process.platform === 'win32') {
+          if (!procExited && proc.exitCode === null) {
+            try {
+              execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+            } catch {
+              try { proc.kill('SIGKILL'); } catch {}
+            }
+          }
+          await Promise.race([exitWaitPromise, new Promise(r => setTimeout(r, 2500))]);
+        } else {
+          // Signal the ENTIRE owned POSIX process group (-pid), even if parent already exited, so descendants die too!
+          try { process.kill(-proc.pid, 'SIGTERM'); } catch {
+            try { if (!procExited) proc.kill('SIGTERM'); } catch {}
+          }
+          const exitedGracefully = await Promise.race([
+            exitWaitPromise.then(() => true),
+            new Promise(r => setTimeout(() => r(false), 3000)),
+          ]);
+          if (!exitedGracefully) {
+            try { process.kill(-proc.pid, 'SIGKILL'); } catch {
+              try { proc.kill('SIGKILL'); } catch {}
+            }
+            await Promise.race([exitWaitPromise, new Promise(r => setTimeout(r, 2000))]);
+          }
         }
-      } else {
-        try { proc.kill('SIGTERM'); } catch {}
-        await new Promise((resolve) => {
-          const t = setTimeout(() => {
-            try { proc.kill('SIGKILL'); } catch {}
-            resolve();
-          }, 3000);
-          proc.once('exit', () => { clearTimeout(t); resolve(); });
-        });
       }
+      if (readyDir) {
+        try { rmSync(readyDir, { recursive: true, force: true }); } catch {}
+      }
+      if (profileDir && ephemeralProfile && options.keepProfile !== true) {
+        await new Promise(r => setTimeout(r, 250));
+        try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
+      }
+    })();
+    return closePromise;
+  };
+
+  try {
+    profileDir = ephemeralProfile
+      ? mkdtempSync(path.join(tmpdir(), 'floorp-agent-profile-'))
+      : path.resolve(String(options.profileDir));
+    assertNotPrimaryProfileDir(profileDir);
+    ensureRealDirectoryNoSymlink(profileDir, 'Profile directory');
+
+    readyDir = mkdtempSync(path.join(tmpdir(), 'floorp-agent-ready-'));
+    const readyFile = path.join(readyDir, 'ready.json');
+    const launchNonce = randomBytes(16).toString('hex');
+
+    // Package addon/ into isolated profile extensions/ directory without following symlinks!
+    const extDir = path.join(profileDir, 'extensions');
+    ensureRealDirectoryNoSymlink(extDir, 'Profile extensions directory');
+    writeFileNoFollowAtomic(extDir, 'agent-native@floorp.local.xpi', buildXpiBuffer(addonDir), 0o600);
+
+    // Write directHostConfig (NO authToken on disk; allowedAddonDirs encoded as JSON array!)
+    const directConfig = {
+      nodePath: process.execPath,
+      cliPath,
+      session,
+      allowPrivileged,
+      ...(routinesFile ? { routinesFile } : {}),
+    };
+
+    const userJsLines = [
+      'user_pref("extensions.experiments.enabled", true);',
+      'user_pref("xpinstall.signatures.required", false);',
+      'user_pref("extensions.autoDisableScopes", 0);',
+      'user_pref("extensions.enabledScopes", 15);',
+      'user_pref("extensions.startupScanScopes", 15);',
+      'user_pref("privacy.userContext.enabled", true);',
+      'user_pref("privacy.userContext.ui.enabled", true);',
+      'user_pref("browser.tabs.unloadOnLowMemory", true);',
+      'user_pref("browser.shell.checkDefaultBrowser", false);',
+      'user_pref("browser.startup.page", 0);',
+      'user_pref("browser.startup.homepage_override.mstone", "ignore");',
+      'user_pref("datareporting.policy.firstRunURL", "");',
+      'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);',
+      'user_pref("browser.aboutwelcome.enabled", false);',
+      'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);',
+      'user_pref("dom.disable_open_during_load", false);',
+      `user_pref("extensions.agentNative.directHostConfig", ${JSON.stringify(JSON.stringify(directConfig))});`,
+      ...(allowedAddonDirs.length > 0
+        ? [`user_pref("extensions.agentNative.allowedAddonDirs", ${JSON.stringify(JSON.stringify(allowedAddonDirs))});`]
+        : []),
+    ];
+    writeFileNoFollowAtomic(profileDir, 'user.js', `${userJsLines.join('\n')}\n`, 0o600);
+
+    const args = ['-no-remote', '-profile', profileDir];
+    if (headless) args.push('-headless');
+    args.push('about:blank');
+
+    const childEnv = {
+      ...process.env,
+      FLOORP_AGENT_LAUNCH_NONCE: launchNonce,
+      FLOORP_AGENT_READY_FILE: readyFile,
+    };
+    if (authToken) childEnv.FLOORP_AGENT_TOKEN = authToken;
+    else delete childEnv.FLOORP_AGENT_TOKEN;
+
+    proc = spawn(binaryPath, args, {
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: headless,
+      detached: process.platform !== 'win32',
+    });
+
+    let spawnError = null;
+    proc.once('error', (err) => {
+      spawnError = err;
+      procExited = true;
+      exitResolve();
+    });
+    proc.once('exit', (code, signal) => {
+      procExited = true;
+      exitResolve();
+      for (const cb of [...exitCallbacks]) {
+        try { cb({ code, signal }); } catch {}
+      }
+    });
+
+    const logs = [];
+    const pushLog = (chunk) => {
+      const str = chunk.toString('utf8');
+      if (logs.length < 200) logs.push(str);
+    };
+    proc.stdout?.on('data', pushLog);
+    proc.stderr?.on('data', pushLog);
+
+    // Phase 1 of handshake: wait for OUR OWN spawned native-host to atomically create readyFile (ZERO token sent yet!)
+    const startupTimeoutMs = Number(options.startupTimeoutMs ?? 30_000);
+    const deadline = Date.now() + startupTimeoutMs;
+    let hostReady = null;
+
+    while (Date.now() < deadline) {
+      if (spawnError) {
+        throw new Error(`Failed to spawn Gecko binary "${binaryPath}": ${spawnError.message}`);
+      }
+      if (procExited || proc.exitCode !== null) {
+        throw new Error(`Gecko process exited prematurely (code=${proc.exitCode}) before native host became ready.\nLogs:\n${logs.join('').slice(-2000)}`);
+      }
+      if (existsSync(readyFile)) {
+        try {
+          const st = lstatSync(readyFile);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            const parsed = JSON.parse(readFileSync(readyFile, 'utf8'));
+            if (parsed && parsed.launchNonce === launchNonce && parsed.endpoint === endpoint && Number.isInteger(parsed.pid)) {
+              hostReady = parsed;
+              break;
+            }
+          }
+        } catch {
+          // Wait briefly if file write is still flushing
+        }
+      }
+      await new Promise(r => setTimeout(r, 150));
     }
-    if (ephemeralProfile && options.keepProfile !== true) {
-      // Brief pause on Windows so released file handles unlock SQLite files cleanly
+
+    if (!hostReady) {
+      throw new Error(`Timed out after ${startupTimeoutMs}ms waiting for spawned native-host readiness handshake on ${endpoint}.\nLogs:\n${logs.join('').slice(-2000)}`);
+    }
+
+    // Phase 2 of handshake: NOW verify authenticated system.health echoes our exact launchNonce!
+    let health = null;
+    let reqSeq = 1;
+    while (Date.now() < deadline) {
+      if (spawnError) {
+        throw new Error(`Failed to spawn Gecko binary "${binaryPath}": ${spawnError.message}`);
+      }
+      if (procExited || proc.exitCode !== null) {
+        throw new Error(`Gecko process exited prematurely (code=${proc.exitCode}) during health verification.\nLogs:\n${logs.join('').slice(-2000)}`);
+      }
+      try {
+        const reply = await sendIpcRequest(
+          endpoint,
+          { jsonrpc: '2.0', id: reqSeq++, method: METHODS.HEALTH, params: {} },
+          { authToken, timeoutMs: 2500 },
+        );
+        if (reply?.result?.ok && reply.result.engine === 'gecko-native-addon' && reply.result.launchNonce === launchNonce) {
+          health = reply.result;
+          break;
+        }
+      } catch {
+        // Retry briefly if bridge listener is finishing initial attach
+      }
       await new Promise(r => setTimeout(r, 250));
-      try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
     }
-  };
 
-  // Wait for live Gecko add-on -> Subprocess native-host -> IPC pipe handshake!
-  const startupTimeoutMs = Number(options.startupTimeoutMs ?? 30_000);
-  const deadline = Date.now() + startupTimeoutMs;
-  let health = null;
-  let reqSeq = 1;
-
-  while (Date.now() < deadline) {
-    if (proc.exitCode !== null) {
-      await close();
-      throw new Error(`Gecko process exited prematurely (code=${proc.exitCode}) before IPC became ready.\nLogs:\n${logs.join('').slice(-2000)}`);
+    if (!health) {
+      throw new Error(`Timed out after ${startupTimeoutMs}ms waiting for verified live Gecko health with matching launchNonce on ${endpoint}.\nLogs:\n${logs.join('').slice(-2000)}`);
     }
-    try {
-      const reply = await sendIpcRequest(
-        endpoint,
-        { jsonrpc: '2.0', id: reqSeq++, method: METHODS.HEALTH, params: {} },
-        { authToken, timeoutMs: 1200 },
-      );
-      if (reply?.result?.ok) {
-        health = reply.result;
-        break;
-      }
-    } catch {
-      // Pipe not ready yet
-    }
-    await new Promise(r => setTimeout(r, 350));
-  }
 
-  if (!health) {
+    // Remove temporary readyDir once handshake succeeded
+    try { rmSync(readyDir, { recursive: true, force: true }); } catch {}
+    readyDir = null;
+
+    return {
+      binaryPath,
+      profileDir,
+      session,
+      endpoint,
+      authToken,
+      launchNonce,
+      headless,
+      pid: proc.pid,
+      nativeHostPid: hostReady.pid,
+      health,
+      onExit(cb) {
+        if (procExited) {
+          try { cb({ code: proc.exitCode, signal: null }); } catch {}
+          return () => {};
+        }
+        exitCallbacks.add(cb);
+        return () => exitCallbacks.delete(cb);
+      },
+      async invoke(method, params = {}, callOpts = {}) {
+        const reply = await sendIpcRequest(
+          endpoint,
+          { jsonrpc: '2.0', id: reqSeq++, method, params },
+          { authToken, timeoutMs: callOpts.timeoutMs ?? 30_000 },
+        );
+        if (reply.error) {
+          const err = new Error(reply.error.message);
+          err.rpcCode = reply.error.code;
+          err.rpcData = reply.error.data;
+          throw err;
+        }
+        return reply.result;
+      },
+      getLogs() {
+        return logs.join('');
+      },
+      close,
+    };
+  } catch (err) {
     await close();
-    throw new Error(`Timed out after ${startupTimeoutMs}ms waiting for live Gecko IPC on ${endpoint}.\nLogs:\n${logs.join('').slice(-2000)}`);
+    throw err;
   }
-
-  return {
-    binaryPath,
-    profileDir,
-    session,
-    endpoint,
-    authToken,
-    headless,
-    pid: proc.pid,
-    health,
-    async invoke(method, params = {}, callOpts = {}) {
-      const reply = await sendIpcRequest(
-        endpoint,
-        { jsonrpc: '2.0', id: reqSeq++, method, params },
-        { authToken, timeoutMs: callOpts.timeoutMs ?? 30_000 },
-      );
-      if (reply.error) {
-        const err = new Error(reply.error.message);
-        err.rpcCode = reply.error.code;
-        err.rpcData = reply.error.data;
-        throw err;
-      }
-      return reply.result;
-    },
-    getLogs() {
-      return logs.join('');
-    },
-    close,
-  };
 }

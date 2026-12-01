@@ -38,6 +38,8 @@ const PROTECTED_PREF_PREFIX = 'extensions.agentNative.';
 const ALLOWED_ADDON_DIRS_PREF = 'extensions.agentNative.allowedAddonDirs';
 const DIRECT_HOST_CONFIG_PREF = 'extensions.agentNative.directHostConfig';
 const MAX_DIRECT_READ_BYTES = 1024 * 1024;
+const MAX_DIRECT_QUEUE_BYTES = 4 * 1024 * 1024;
+const MAX_DIRECT_QUEUE_ITEMS = 64;
 
 function encodeUtf8Bytes(str) {
   if (typeof TextEncoder === 'function') {
@@ -123,6 +125,16 @@ function getAllowedAddonRoots() {
   }
   const raw = Services.prefs.getStringPref(ALLOWED_ADDON_DIRS_PREF, '').trim();
   if (!raw) return [];
+  // Prefer JSON array encoding so legitimate directory names containing ';' never split into multiple roots!
+  if (raw.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(s => typeof s === 'string' && s.trim() && !s.includes('\0')).map(s => s.trim());
+    } catch {
+      return [];
+    }
+  }
   return raw.split(';').map(s => s.trim()).filter(Boolean);
 }
 
@@ -149,12 +161,16 @@ function validateAddonInstallPath(filePath, temporary) {
   }
 
   const file = new FileUtils.File(filePath);
-  file.normalize();
   if (!file.exists()) {
     throw new Error(`Add-on path does not exist: ${filePath}`);
   }
+  // Check isSymlink() BEFORE normalize() because nsLocalFileUnix.normalize() resolves symlinks!
   if (file.isSymlink()) {
     throw new Error('Add-on filePath must not be a symbolic link');
+  }
+  file.normalize();
+  if (!file.exists()) {
+    throw new Error(`Add-on path does not exist: ${filePath}`);
   }
   if (!temporary && !file.isFile()) {
     throw new Error('Permanent add-on installation requires a regular .xpi file');
@@ -166,7 +182,7 @@ function validateAddonInstallPath(filePath, temporary) {
   // Enforce operator-configured allowlist (deny-by-default unless operator opts in via pref)
   const roots = getAllowedAddonRoots();
   if (roots.length === 0) {
-    throw new Error(`Add-on install blocked: set string pref "${ALLOWED_ADDON_DIRS_PREF}" to a semicolon-separated list of trusted local directories first`);
+    throw new Error(`Add-on install blocked: set string pref "${ALLOWED_ADDON_DIRS_PREF}" to a JSON array or semicolon-separated list of trusted local directories first`);
   }
   // Native filesystem containment: preserve literal backslashes and exact case on all non-Windows OSes (including macOS)
   const sep = isWin ? '\\' : '/';
@@ -179,8 +195,9 @@ function validateAddonInstallPath(filePath, temporary) {
   const inAllowedRoot = roots.some((root) => {
     try {
       const rf = new FileUtils.File(root);
-      rf.normalize();
       if (rf.exists() && rf.isSymlink()) return false;
+      rf.normalize();
+      if (!rf.exists() || !rf.isDirectory()) return false;
       const base = norm(rf.path);
       if (!base) return false;
       if (!isWin && base === '/') return canonicalPath.startsWith('/');
@@ -195,7 +212,8 @@ function validateAddonInstallPath(filePath, temporary) {
   return file;
 }
 
-function validateLocalRegularFile(filePath, label) {
+function validateLocalRegularFile(filePath, label, options = {}) {
+  const allowSymlink = options.allowSymlink === true;
   if (typeof filePath !== 'string' || filePath.trim() === '' || filePath.includes('\0')) {
     throw new Error(`${label} must be a non-empty local path without null bytes`);
   }
@@ -212,9 +230,16 @@ function validateLocalRegularFile(filePath, label) {
     throw new Error(`${label} must not contain parent-directory traversal ("..")`);
   }
   const file = new FileUtils.File(filePath);
+  if (!file.exists()) {
+    throw new Error(`${label} must reference an existing regular file`);
+  }
+  // Check isSymlink() BEFORE normalize() so POSIX symlinks are caught accurately
+  if (!allowSymlink && file.isSymlink()) {
+    throw new Error(`${label} must not be a symbolic link`);
+  }
   file.normalize();
-  if (!file.exists() || !file.isFile() || file.isSymlink()) {
-    throw new Error(`${label} must reference an existing non-symlink regular file`);
+  if (!file.exists() || !file.isFile()) {
+    throw new Error(`${label} must reference an existing regular file`);
   }
   return file;
 }
@@ -229,11 +254,12 @@ function readDirectHostConfig() {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('directHostConfig pref must be a JSON object');
   }
-  const nodeFile = validateLocalRegularFile(parsed.nodePath, 'directHostConfig.nodePath');
-  if (!/^node(?:\.exe)?$/i.test(nodeFile.leafName)) {
+  // Allow package-manager symlinks (e.g. /usr/bin/node -> nodejs or Homebrew) for nodePath, verifying final leafName
+  const nodeFile = validateLocalRegularFile(parsed.nodePath, 'directHostConfig.nodePath', { allowSymlink: true });
+  if (!/^node(?:js|\d+(?:\.\d+)*)?(?:\.exe)?$/i.test(nodeFile.leafName)) {
     throw new Error('directHostConfig.nodePath must point to a node executable');
   }
-  const cliFile = validateLocalRegularFile(parsed.cliPath, 'directHostConfig.cliPath');
+  const cliFile = validateLocalRegularFile(parsed.cliPath, 'directHostConfig.cliPath', { allowSymlink: false });
   if (!/cli\.mjs$/i.test(cliFile.leafName)) {
     throw new Error('directHostConfig.cliPath must point to cli.mjs');
   }
@@ -267,7 +293,10 @@ this.agentNative = class extends ExtensionAPI {
   #actorsRegistered = false;
   #resourceRegistered = false;
   #directProc = null;
+  #directConnectSeq = 0;
   #directWriteQueue = [];
+  #directInflightWrite = null;
+  #directQueuedBytes = 0;
   #directWriting = false;
   #directMessageListeners = new Set();
   #directDisconnectListeners = new Set();
@@ -279,8 +308,22 @@ this.agentNative = class extends ExtensionAPI {
   #closeDirectHost(reason = 'Direct host closed', notify = true) {
     const proc = this.#directProc;
     this.#directProc = null;
+    const inflight = this.#directInflightWrite;
+    this.#directInflightWrite = null;
+    const pendingWrites = this.#directWriteQueue;
     this.#directWriteQueue = [];
+    this.#directQueuedBytes = 0;
     this.#directWriting = false;
+    if (inflight && !inflight.settled) {
+      inflight.settled = true;
+      try { inflight.reject(new ExtensionError(reason)); } catch {}
+    }
+    for (const item of pendingWrites) {
+      if (!item.settled) {
+        item.settled = true;
+        try { item.reject(new ExtensionError(reason)); } catch {}
+      }
+    }
     if (proc) {
       try { proc.stdin.close().catch(() => {}); } catch {}
       try { proc.kill(1500).catch(() => {}); } catch {}
@@ -318,25 +361,42 @@ this.agentNative = class extends ExtensionAPI {
   #drainDirectWriteQueue(proc) {
     if (this.#directWriting || this.#directProc !== proc || this.#directWriteQueue.length === 0) return;
     this.#directWriting = true;
-    const payloadBuf = this.#directWriteQueue.shift();
-    const headerBuf = Uint32Array.of(payloadBuf.byteLength).buffer;
+    const item = this.#directWriteQueue.shift();
+    this.#directInflightWrite = item;
+    const payloadBuf = item.buf;
+    const payloadLen = payloadBuf.byteLength;
+    const headerBuf = Uint32Array.of(payloadLen).buffer;
     Promise.all([
       proc.stdin.write(headerBuf),
       proc.stdin.write(payloadBuf),
     ])
       .then(() => {
+        if (this.#directInflightWrite === item) this.#directInflightWrite = null;
+        this.#directQueuedBytes = Math.max(0, this.#directQueuedBytes - payloadLen);
         this.#directWriting = false;
+        if (!item.settled) {
+          item.settled = true;
+          item.resolve({ queued: false, writtenBytes: payloadLen });
+        }
         this.#drainDirectWriteQueue(proc);
       })
       .catch((err) => {
+        if (this.#directInflightWrite === item) this.#directInflightWrite = null;
+        this.#directQueuedBytes = Math.max(0, this.#directQueuedBytes - payloadLen);
         this.#directWriting = false;
+        const msg = err?.message ?? 'Direct host write failed';
+        if (!item.settled) {
+          item.settled = true;
+          try { item.reject(new ExtensionError(msg)); } catch {}
+        }
         if (this.#directProc === proc) {
-          this.#closeDirectHost(err?.message ?? 'Direct host write failed', true);
+          this.#closeDirectHost(msg, true);
         }
       });
   }
 
   #ensureUnregistered() {
+    this.#directConnectSeq++;
     this.#closeDirectHost('Extension shutdown', false);
     if (this.#actorsRegistered) {
       try {
@@ -533,6 +593,19 @@ this.agentNative = class extends ExtensionAPI {
           };
         },
 
+        getBrowserInfo: async () => {
+          const nonce = Services.env?.exists('FLOORP_AGENT_LAUNCH_NONCE')
+            ? Services.env.get('FLOORP_AGENT_LAUNCH_NONCE')
+            : null;
+          return {
+            name: String(Services.appinfo?.name ?? 'Gecko'),
+            version: String(Services.appinfo?.version ?? ''),
+            platformVersion: String(Services.appinfo?.platformVersion ?? ''),
+            os: String(Services.appinfo?.OS ?? ''),
+            launchNonce: nonce || null,
+          };
+        },
+
         hasDirectHostConfig: async () => {
           try {
             return Boolean(readDirectHostConfig());
@@ -546,11 +619,12 @@ this.agentNative = class extends ExtensionAPI {
           if (!cfg) {
             throw new Error(`No ${DIRECT_HOST_CONFIG_PREF} configured`);
           }
+          const seq = ++this.#directConnectSeq;
           this.#closeDirectHost('Reconnecting direct host', false);
           const args = [cfg.cliPath, 'native-host', '--session', cfg.session];
           if (cfg.allowPrivileged) args.push('--allow-privileged');
           if (cfg.routinesFile) args.push('--routines-file', cfg.routinesFile);
-          // Auth token (if any) is inherited strictly via FLOORP_AGENT_TOKEN env var (never written to prefs/argv!)
+          // Auth token & ready-file path are inherited strictly via env vars (never written to prefs/argv!)
           const proc = await Subprocess.call({
             command: cfg.nodePath,
             arguments: args,
@@ -558,6 +632,12 @@ this.agentNative = class extends ExtensionAPI {
             environmentAppend: true,
             stderr: 'pipe',
           });
+          // Guard against concurrent connectDirectHost() calls or shutdown racing with Subprocess.call()
+          if (seq !== this.#directConnectSeq) {
+            try { proc.stdin.close().catch(() => {}); } catch {}
+            try { proc.kill(1500).catch(() => {}); } catch {}
+            throw new Error('Direct host connection was superseded by a newer connect/shutdown');
+          }
           this.#directProc = proc;
           this.#startDirectReadLoop(proc);
           // Drain stderr asynchronously so child stderr pipe can never block
@@ -582,12 +662,23 @@ this.agentNative = class extends ExtensionAPI {
           if (encoded.byteLength > MAX_DIRECT_READ_BYTES) {
             throw new Error(`Direct host message (${encoded.byteLength}B) exceeds 1 MiB cap`);
           }
-          this.#directWriteQueue.push(encoded);
-          this.#drainDirectWriteQueue(proc);
-          return { queued: true };
+          // Bounded backpressure: disconnect a stalled direct host before retaining unbounded ArrayBuffers in chrome RAM!
+          if (
+            this.#directWriteQueue.length >= MAX_DIRECT_QUEUE_ITEMS
+            || (this.#directQueuedBytes + encoded.byteLength) > MAX_DIRECT_QUEUE_BYTES
+          ) {
+            this.#closeDirectHost('Direct host write queue ceiling exceeded (stalled host)', true);
+            throw new Error(`Direct host write queue exceeded ceiling (${MAX_DIRECT_QUEUE_ITEMS} msgs / ${MAX_DIRECT_QUEUE_BYTES}B)`);
+          }
+          return new Promise((resolve, reject) => {
+            this.#directQueuedBytes += encoded.byteLength;
+            this.#directWriteQueue.push({ buf: encoded, resolve, reject, settled: false });
+            this.#drainDirectWriteQueue(proc);
+          });
         },
 
         disconnectDirectHost: async () => {
+          this.#directConnectSeq++;
           this.#closeDirectHost('Disconnected by add-on', false);
           return { disconnected: true };
         },

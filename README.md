@@ -20,18 +20,25 @@ Requires Node.js v24 (for the unflagged `--permission` benchmark; core CLI and M
 node --test tests/unit/*.test.mjs tests/integration/*.test.mjs
 node --permission --allow-fs-read=. benchmark.mjs
 
-# Live real-world E2E suite against installed Floorp / Firefox ESR / Dev / Nightly (zero registry edits):
+# Live real-world E2E suite (requires an installed Floorp / Firefox ESR / Dev / Nightly binary
+# and outbound HTTPS access to Wikipedia and Hacker News; makes zero registry edits):
 node --test tests/e2e/real-floorp.test.mjs
 
-# One-command isolated live Floorp/Gecko launch (packages add-on into an ephemeral profile; never touches your daily profile or registry):
-node bin/cli.mjs launch --browser floorp --headless --session live --allow-privileged
-node bin/cli.mjs doctor --session live --token "$FLOORP_AGENT_TOKEN"
+# Launch an isolated live Floorp/Gecko session in Terminal 1 (least-privilege by default;
+# runs in the foreground until Ctrl-C or browser exit — add --allow-privileged only if you need prefs.set/addons.install/cookies.*):
+#   bash/zsh:   export FLOORP_AGENT_TOKEN="$(openssl rand -hex 24)"
+#   PowerShell: $env:FLOORP_AGENT_TOKEN = "replace-with-a-random-secret"
+node bin/cli.mjs launch --browser floorp --headless --session live
+
+# In Terminal 2 (with the same FLOORP_AGENT_TOKEN env var set — or --token-file <0600-path>):
+node bin/cli.mjs doctor --session live --json
+node bin/cli.mjs rpc system.health '{}' --session live
 node bin/cli.mjs serve --port 4399
 ```
 
 ### Zero-Registry Isolated Launch vs. Permanent Profile Attachment
 
-- **Recommended (Zero Registry, Zero Daily-Profile Risk):** `node bin/cli.mjs launch [--browser floorp] [--headless] [--session live] [--allow-privileged] [--profile ./isolated-profile]` automatically builds the add-on `.xpi` in pure Node.js, configures `extensions.agentNative.directHostConfig` inside an isolated profile directory (refusing primary `~/.floorp`, `~/.mozilla/firefox`, or `%APPDATA%\Floorp\Profiles` roots), passes `FLOORP_AGENT_TOKEN` strictly via environment variable (never written to `user.js`/`prefs.js`), and connects the add-on directly to `bin/cli.mjs native-host` via Gecko's `Subprocess.sys.mjs` over 4-byte LE Native Messaging framing.
+- **Recommended (Zero Registry, Zero Daily-Profile Risk):** `node bin/cli.mjs launch [--browser floorp] [--headless] [--session <name>] [--allow-privileged] [--profile ./isolated-profile]` builds the add-on `.xpi` in pure Node.js, configures `extensions.agentNative.directHostConfig` inside an isolated profile directory (refusing primary `~/.floorp`, `~/.mozilla/firefox`, or `%APPDATA%\Floorp\Profiles` roots even across symlinked ancestors), checks the IPC endpoint before spawning, waits for a private `O_CREAT|O_EXCL` `0o600` readiness handshake bound to a per-launch nonce before sending `FLOORP_AGENT_TOKEN` (which is inherited strictly via env var and never written to `user.js`/`prefs.js`), and connects directly to `bin/cli.mjs native-host` via Gecko's `Subprocess.sys.mjs`.
 - **Manual / Permanent Profile Attachment:** Never attach privileged Experiment APIs to your primary daily-driver profile. Stage a self-contained host bundle first:
 
 ```sh
@@ -83,7 +90,7 @@ node bin/cli.mjs rpc routines.rollback '{"routineId":"replay-failed-webhooks","v
 flowchart LR
     Agents["External Agents (MCP / CLI)"] <--> IPC["Hardened IPC Broker (Named Pipe / 0600 Unix Socket + Auth)"]
     Sidebar["In-Browser Agent Sidebar"] <--> BG
-    IPC <-->|4-byte LE Native Messaging| BG["Privileged Add-on (addon/background.js)"]
+    IPC <-->|4-byte LE Framing (Direct Subprocess.sys.mjs or Native Messaging)| BG["Privileged Add-on (addon/background.js)"]
     BG --> Exp["Gecko ExtensionAPI (Services.prefs · AddonManager · resource:// actors)"]
     BG --> Native["WebExtensions (contextualIdentities · cookies · webRequest)"]
     BG <--> Actors["JSWindowActorParent / Child (WeakRef @eN · Readability)"]
@@ -120,28 +127,28 @@ Instead of burning 10–30 LLM turns re-discovering the same website layout on e
 
 | Target Browser | Unsigned `experiment_apis` Support | Notes |
 | --- | --- | --- |
-| **Floorp 12.15+ (Gecko 152+)** | **Live-verified** (`MOZ_REQUIRE_SIGNING=false`, `extensions.experiments.enabled=true` by default) | Full zero-registry `cli.mjs launch` + Fission `webIsolated` container actors (`safeForUntrustedWebProcess: true`), workspaces/sidebar |
+| **Floorp 12.15–12.21+ (Gecko 152–161+)** | **Live-verified** (`MOZ_REQUIRE_SIGNING=false`, `extensions.experiments.enabled=true` by default) | Full zero-registry `cli.mjs launch` + Fission `webIsolated` container actors (`safeForUntrustedWebProcess: true`), workspaces/sidebar |
 | **Firefox Unbranded ESR (128+)** | Supported via `user.js` (`extensions.experiments.enabled`, `xpinstall.signatures.required=false`) | Recommended lean upstream base for long-running background server deployments |
 | **Firefox Developer Edition / Nightly** | Supported via `user.js` | Good for rapid development; faster ABI churn than ESR |
 | **Zen Browser / LibreWolf** | Same Gecko APIs; release builds enforce signing and may use fork-specific Native Messaging host directories | Verify fork Native Messaging path before attaching |
 
-| Tool | Control Protocol | Strengths | Gecko Containers, Full Prefs & Extensions |
-| --- | --- | --- | --- |
-| **Gecko Agent-Native** | Privileged Gecko `ExtensionAPI` + `JSWindowActor` + Native Messaging / `Subprocess` | Native containers, bounded HAR, password redaction, compiled self-healing routines, zero CDP, fully open & modifiable | Yes |
-| `vercel-labs/agent-browser` | Rust daemon + CDP (Chromium) | Zero-setup install, fast Rust CLI, mature `@eN` ARIA snapshots | No (Chromium only) |
-| **CloakHQ / CloakBrowser** | Patched Chromium binary + Playwright / Puppeteer / CDP (`cloakserve`) | Drop-in Playwright stealth binary with C++ fingerprint patches | No (Chromium/CDP; binary is closed-source & non-redistributable under `BINARY-LICENSE.md` with per-launch license key; wrapper only is MIT) |
-| **Stagehand / Playwright** | CDP / WebDriver BiDi | Cross-browser CI maturity, zero signing friction, broad ecosystem | Partial (no `Services.prefs` or `AddonManager`) |
-| **Lightpanda** | Zig headless engine (CDP/BiDi) | Lowest RAM and fastest headless scraping speed | No (headless only, no extensions) |
-| **Floorp `os-api` / `Floorp-OS-Plugin`** | Local Floorp plugin HTTP API | Works on release Floorp without disabling extension signatures | Partial (tabs & basic `/text` Markdown) |
+| Tool | Control Protocol | Strengths | Gecko Containers, Prefs & Extensions | Trade-offs / Licensing |
+| --- | --- | --- | --- | --- |
+| **Gecko Agent-Native** | Privileged Gecko `ExtensionAPI` + `JSWindowActor` + Direct `Subprocess` / Native Messaging | Native containers, bounded HAR, password redaction, compiled self-healing routines, zero CDP | Yes | Requires Floorp or Firefox Unbranded ESR / Dev / Nightly (`experiment_apis`); fully open & modifiable |
+| `vercel-labs/agent-browser` | Rust daemon + CDP (Chromium) | Zero-setup install, fast Rust CLI, mature `@eN` ARIA snapshots | No (Chromium only) | Open source; relies on CDP |
+| **CloakHQ / CloakBrowser** | Patched Chromium binary + Playwright / Puppeteer / CDP (`cloakserve`) | Drop-in Playwright stealth binary with C++ fingerprint patches | No (Chromium / CDP) | Wrapper is MIT, but patched binary is closed-source & non-redistributable (`BINARY-LICENSE.md`) with per-launch license key |
+| **Stagehand / Playwright** | CDP / WebDriver BiDi | Cross-browser CI maturity, zero signing friction, broad ecosystem | Partial (no `Services.prefs` or `AddonManager`) | Open source; no native Gecko container/pref/add-on APIs |
+| **Lightpanda** | Zig headless engine (CDP/BiDi) | Lowest RAM and fastest headless scraping speed | No (headless only, no extensions) | Open source; headless-only custom engine |
+| **Floorp `os-api` / `Floorp-OS-Plugin`** | Local Floorp plugin HTTP API | Works on release Floorp without disabling extension signatures | Partial (tabs & basic `/text` Markdown) | Narrower surface (no HAR streaming, containers, or full prefs/add-ons) |
 
-## Live Floorp 12.15.0 (Gecko 152.0) Real-World Verification
+## Live Floorp 12.21.3 (Gecko 161.0) Real-World Verification
 
-Verified end-to-end against the real installed **`Floorp 12.15.0` (Gecko `152.0`)** binary via `node --test tests/e2e/real-floorp.test.mjs` (isolated headless profile, zero DevTools/CDP, zero Windows Registry edits, **18.8 s** total wall-clock time):
+Verified end-to-end against the real installed **`Floorp 12.21.3@161.0` (Gecko `161.0`)** binary via `node --test tests/e2e/real-floorp.test.mjs` (isolated headless profile, zero DevTools/CDP, zero Windows Registry edits, **18.0–20.9 s** total wall-clock time; confirmed via live `Services.appinfo` product/version + per-launch `launchNonce` + separate-process authenticated `cli.mjs rpc`):
 
-- **Live Public HTTPS & Real Streaming HAR:** Loaded `https://en.wikipedia.org/wiki/Mozilla_Firefox` (following real 301 redirect inside container `firefox-container-1`) and `https://news.ycombinator.com/`. Extracted compact Markdown (`11,999` chars vs `131,072`-char capped `page.rawHtml`, `>= 90.8%` reduction vs cap), `150` Wikipedia / `120` HN `@eN` interactive controls + headings, incremental `page.diff`, and `25` live HTTPS entries via Gecko `webRequest.filterResponseData` (`StreamFilter`) under the transport byte cap.
+- **Live Public HTTPS & Real Streaming HAR:** Loaded `https://en.wikipedia.org/wiki/Mozilla_Firefox` (following real 301 redirect inside container `firefox-container-1`) and `https://news.ycombinator.com/`. Extracted compact Markdown (`11,999` chars vs `131,072`-char capped `page.rawHtml`, `>= 90.8%` reduction vs cap), `150` Wikipedia / `120` HN `@eN` interactive controls + headings, incremental `page.diff`, `23–30` live Wikipedia HTTPS entries, and deterministic response-body capture (`spaStreamFilterCaptured: true`) via Gecko `webRequest.filterResponseData` (`StreamFilter`) under the transport byte cap.
 - **Complex SPA, Shadow DOM, Real Pixel Occlusion & Focus Security:** Verified HTML `<label for>` resolution, `<input type="password">` redaction, real `document.elementFromPoint` modal occlusion (`ELEMENT_OBSCURED`), open Shadow DOM piercing (controls inside Web Components are actionable, not falsely obscured by their shadow host), async Shadow DOM `MutationObserver` wait (`page.waitFor`), same-document `history.pushState` URL wakeups, and synchronous `onfocus` type-flip / `pushState` hijack / `onchange` mutation defenses in background tabs.
-- **Container Isolation, Live Self-Healing Routines & Privileged APIs:** Proved real Multi-Account Container `HttpOnly` cookie isolation (`firefox-container-1` vs `firefox-container-2`), live end-to-end record -> mutated DOM -> Tier-1 zero-LLM self-heal -> auto-patch -> Tier-0 -> Tier-2 `pauseForHeal`/`resume` -> human-gate pause/resume, `Services.prefs` set/snapshot/restore with `extensions.agentNative.*` write protection and `directHostConfig` redaction, and `AddonManager` temporary `.xpi` install/disable/uninstall with allowlist enforcement.
-- **Live Gecko 25-Cycle Soak Telemetry (3 Consecutive Runs):** Across 3 back-to-back full runs (18.5–20.9 s each), real `nsIMemoryReporterManager.residentFast` stayed flat around ~522–559 MiB (`550.4 -> 549.9 MiB`, `559.4 -> 540.4 MiB`, `521.9 -> 532.4 MiB`), with `0` lingering `@eN` refs, `0` leaked tabs, and HAR ring buffer bounded at `54.8–91.5 KiB` (`< 256 KiB` cap, `120–134` entries evicted).
+- **Container Isolation, Live Self-Healing Routines & Privileged APIs:** Proved real Multi-Account Container `HttpOnly` cookie isolation (`firefox-container-1` vs `firefox-container-2`), live end-to-end record -> mutated DOM -> Tier-1 zero-LLM self-heal -> auto-patch -> Tier-0 -> Tier-2 `pauseForHeal`/`resume` -> human-gate pause/resume, `Services.prefs` set/snapshot/restore with `extensions.agentNative.*` write protection and `directHostConfig` redaction, and `AddonManager` temporary `.xpi` install/disable/uninstall plus live `outside operator-configured allowedAddonDirs` refusal on an existing out-of-root `.xpi`.
+- **Live Gecko 25-Cycle Soak Telemetry:** Across repeated full runs (18.0–20.9 s each), real `nsIMemoryReporterManager.residentFast` settled around ~532–550 MiB after 25 live tab lifecycles (`550.4 -> 549.9`, `559.4 -> 540.4`, `521.9 -> 532.4`, `631.0 -> 543.9 MiB`), with `0` lingering `@eN` refs, `0` leaked tabs, and HAR ring buffer bounded at `54.8–91.5 KiB` (`< 256 KiB` cap, `120–134` entries evicted).
 
 ## Offline Simulator & Token-Reduction Benchmark (Node.js Harness)
 

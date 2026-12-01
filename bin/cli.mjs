@@ -13,7 +13,7 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, lstatSync, openSync, readFileSync, statSync, writeSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -43,7 +43,7 @@ const UI_DIR = path.join(REPO_ROOT, 'ui');
 
 const BOOLEAN_FLAGS = new Set(['json', 'no-open', 'allow-privileged', 'headless', 'help']);
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = argv.slice(2);
   let cmd = args[0] ?? 'help';
   // Firefox Native Messaging launches `<hostPath> <manifestPath.json> <extensionId>` directly
@@ -57,7 +57,16 @@ function parseArgs(argv) {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       if (eq > 2) {
-        flags[a.slice(2, eq)] = a.slice(eq + 1);
+        const key = a.slice(2, eq);
+        const val = a.slice(eq + 1);
+        if (BOOLEAN_FLAGS.has(key)) {
+          const low = val.toLowerCase();
+          if (low === 'true' || low === '1') flags[key] = true;
+          else if (low === 'false' || low === '0') flags[key] = false;
+          else throw new Error(`Invalid boolean value for --${key}: "${val}" (expected true/false/1/0)`);
+        } else {
+          flags[key] = val;
+        }
         continue;
       }
       const key = a.slice(2);
@@ -77,6 +86,57 @@ function parseArgs(argv) {
     }
   }
   return { cmd, positionals, flags };
+}
+
+export function resolveAuthToken(flags, env = process.env) {
+  if (flags['token-file'] !== undefined) {
+    if (typeof flags['token-file'] !== 'string' || !flags['token-file'].trim()) {
+      throw new Error('--token-file requires a file path');
+    }
+    const tf = path.resolve(flags['token-file'].trim());
+    const st = lstatSync(tf);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`--token-file must reference a regular non-symlink file: ${tf}`);
+    }
+    if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+      throw new Error(`--token-file must not be group/world readable (set chmod 0600): ${tf}`);
+    }
+    const tok = readFileSync(tf, 'utf8').trim();
+    if (!tok) throw new Error(`--token-file is empty: ${tf}`);
+    return tok;
+  }
+  if (typeof flags.token === 'string' && flags.token.trim()) {
+    return flags.token.trim();
+  }
+  if (typeof env.FLOORP_AGENT_TOKEN === 'string' && env.FLOORP_AGENT_TOKEN.trim()) {
+    return env.FLOORP_AGENT_TOKEN.trim();
+  }
+  return undefined;
+}
+
+function writeReadyHandshakeIfRequested(endpoint) {
+  const readyFile = process.env.FLOORP_AGENT_READY_FILE;
+  if (!readyFile || !readyFile.trim()) return;
+  const payload = JSON.stringify({
+    ok: true,
+    pid: process.pid,
+    endpoint,
+    launchNonce: process.env.FLOORP_AGENT_LAUNCH_NONCE || null,
+  });
+  const flags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd = null;
+  try {
+    fd = openSync(readyFile, flags, 0o600);
+    const buf = Buffer.from(payload, 'utf8');
+    let written = 0;
+    while (written < buf.length) {
+      written += writeSync(fd, buf, written, buf.length - written);
+    }
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
+  }
 }
 
 function readBody(req, maxBytes = 1024 * 1024) {
@@ -386,7 +446,7 @@ export async function startWorkbenchServer(runtime, port = 0) {
   return { server, url: `http://127.0.0.1:${actualPort}`, port: actualPort, sessionToken };
 }
 
-async function runDoctor(flags) {
+async function runDoctor(flags, authToken = undefined) {
   const endpoint = flags.connect ? String(flags.connect) : defaultIpcEndpoint(flags.session ?? 'live');
   const checks = [];
   const major = Number(process.versions.node.split('.')[0]);
@@ -424,7 +484,7 @@ async function runDoctor(flags) {
   let liveReachable = false;
   let liveDetail = 'No live daemon listening on endpoint (expected when Floorp/Firefox add-on is not currently attached)';
   try {
-    const res = await sendIpcRequest(endpoint, { jsonrpc: '2.0', id: 1, method: METHODS.HEALTH, params: {} }, { timeoutMs: 800, authToken: flags.token ? String(flags.token) : undefined });
+    const res = await sendIpcRequest(endpoint, { jsonrpc: '2.0', id: 1, method: METHODS.HEALTH, params: {} }, { timeoutMs: 800, authToken });
     if (res?.result?.ok) {
       liveReachable = true;
       liveDetail = `Connected to ${res.result.engine ?? 'runtime'} at ${endpoint}`;
@@ -487,9 +547,9 @@ async function runSoak(cycles = 500) {
 
 async function main() {
   const { cmd, positionals, flags } = parseArgs(process.argv);
-  const authToken = flags.token ? String(flags.token) : (process.env.FLOORP_AGENT_TOKEN || undefined);
+  const authToken = resolveAuthToken(flags);
   const routinesFile = resolveRoutinesFileFlag(flags);
-  const policy = createCapabilityPolicy(flags['allow-privileged'] ? ALL_CAPABILITIES : SAFE_DEFAULT_CAPABILITIES);
+  const policy = createCapabilityPolicy(flags['allow-privileged'] === true ? ALL_CAPABILITIES : SAFE_DEFAULT_CAPABILITIES);
 
   if (cmd === 'serve') {
     const runtime = flags.connect
@@ -514,6 +574,7 @@ async function main() {
     const endpoint = flags.endpoint ?? defaultIpcEndpoint(flags.session ?? 'live');
     const bridge = new LiveNativeMessagingBridge(process.stdin, process.stdout, { policy, routinesFile });
     const daemon = await startIpcDaemon(bridge, { endpoint, authToken });
+    writeReadyHandshakeIfRequested(daemon.endpoint);
     const shutdown = async () => {
       bridge.close();
       await daemon.close();
@@ -570,7 +631,7 @@ async function main() {
   }
 
   if (cmd === 'doctor') {
-    const report = await runDoctor(flags);
+    const report = await runDoctor(flags, authToken);
     console.log(JSON.stringify(report, null, 2));
     if (!report.ok) process.exitCode = 1;
     return;
@@ -595,14 +656,23 @@ async function main() {
   }
 
   if (cmd === 'launch') {
+    if (!authToken) {
+      throw new Error([
+        'Refusing to launch without an explicit session credential (keeps secrets out of argv and ensures client RPCs can authenticate).',
+        'Set FLOORP_AGENT_TOKEN in your environment first:',
+        '  PowerShell: $env:FLOORP_AGENT_TOKEN = "your-secret-token"; node bin/cli.mjs launch --browser floorp --headless',
+        '  bash/zsh:   export FLOORP_AGENT_TOKEN="your-secret-token" && node bin/cli.mjs launch --browser floorp --headless',
+        'Or pass --token-file <path> pointing to a 0600 credential file.',
+      ].join('\n'));
+    }
     const launched = await launchGeckoBrowser({
       repoRoot: REPO_ROOT,
       browser: typeof flags.browser === 'string' ? flags.browser : undefined,
       binaryPath: typeof flags.binary === 'string' ? flags.binary : undefined,
       profileDir: typeof flags.profile === 'string' ? flags.profile : undefined,
-      headless: Boolean(flags.headless),
-      session: typeof flags.session === 'string' ? flags.session : 'live',
-      allowPrivileged: Boolean(flags['allow-privileged']),
+      headless: flags.headless === true,
+      session: typeof flags.session === 'string' ? flags.session : undefined,
+      allowPrivileged: flags['allow-privileged'] === true,
       authToken,
       routinesFile,
     });
@@ -621,6 +691,9 @@ async function main() {
       await launched.close();
       process.exit(0);
     };
+    launched.onExit(() => {
+      void launched.close().finally(() => process.exit(0));
+    });
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
     return;

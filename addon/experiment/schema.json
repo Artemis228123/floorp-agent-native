@@ -107,6 +107,12 @@
         "parameters": []
       },
       {
+        "name": "getBrowserInfo",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
         "name": "hasDirectHostConfig",
         "type": "function",
         "async": true,

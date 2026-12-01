@@ -196,6 +196,30 @@ function probeUnixSocketStatus(socketPath, timeoutMs = 400) {
   });
 }
 
+export function probeEndpointOccupied(endpoint, timeoutMs = 400) {
+  return new Promise((resolve) => {
+    const probe = net.createConnection(endpoint);
+    let settled = false;
+    const done = (occupied) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      probe.destroy();
+      resolve(occupied);
+    };
+    const timer = setTimeout(() => done(true), timeoutMs);
+    probe.once('connect', () => done(true));
+    probe.once('error', (err) => {
+      // Only unambiguous ENOENT / ECONNREFUSED confirms the endpoint is unoccupied; fail closed otherwise
+      if (err?.code === 'ENOENT' || err?.code === 'ECONNREFUSED') {
+        done(false);
+      } else {
+        done(true);
+      }
+    });
+  });
+}
+
 export async function startIpcDaemon(runtime, options = {}) {
   const isCustomEndpoint = Boolean(options.endpoint);
   const endpoint = options.endpoint ?? defaultIpcEndpoint(options.sessionId);
@@ -375,6 +399,12 @@ export async function startIpcDaemon(runtime, options = {}) {
       try { rmSync(lockPath, { force: true }); } catch {}
     }
   } else {
+    // Windows Named Pipes permit multiple server instances on the same name unless probed first!
+    if (await probeEndpointOccupied(endpoint, 300)) {
+      const err = new Error(`IPC Named Pipe endpoint is already occupied: ${endpoint}`);
+      err.code = 'EADDRINUSE';
+      throw err;
+    }
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(endpoint, () => {

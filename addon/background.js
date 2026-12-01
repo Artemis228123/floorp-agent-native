@@ -58,6 +58,8 @@ const harState = {
 
 const tabSnapshots = new Map(); // tabId -> lastSnapshot
 const tabLastActivity = new Map(); // tabId -> timestamp
+const activeNavWaiters = new Map(); // tabId -> { seq, cancel }
+let nextNavWaitSeq = 1;
 const prefSnapshots = new Map(); // snapshotId -> [{ name, type, value, hasUserValue, isLocked }]
 let nextPrefSnapId = 1;
 const memoryBudget = { maxActiveAgentTabs: 12, idleDiscardMs: 10 * 60_000 };
@@ -578,9 +580,26 @@ async function handleRpc(req) {
   try {
     let result;
     switch (method) {
-      case 'system.health':
-        result = { ok: true, protocolVersion: '1.3.0', engine: 'gecko-native-addon', devToolsAttached: false, cdpAttached: false, nativeConnected: Boolean(nativePort) };
+      case 'system.health': {
+        const info = typeof browser.agentNative?.getBrowserInfo === 'function'
+          ? await browser.agentNative.getBrowserInfo().catch(() => null)
+          : null;
+        result = {
+          ok: true,
+          protocolVersion: '1.3.0',
+          engine: 'gecko-native-addon',
+          devToolsAttached: false,
+          cdpAttached: false,
+          nativeConnected: Boolean(nativePort),
+          ...(info ? {
+            browserName: info.name,
+            browserVersion: info.version,
+            platformVersion: info.platformVersion,
+            launchNonce: info.launchNonce,
+          } : {}),
+        };
         break;
+      }
       case 'system.memoryStats': {
         const [geckoMem, tabs] = await Promise.all([
           browser.agentNative.getMemorySummary(),
@@ -655,7 +674,7 @@ async function handleRpc(req) {
         });
         tabLastActivity.set(tab.id, Date.now());
         await enforceMaxActiveTabs(tab.id);
-        const loadState = await waitForTabReady(tab.id, targetUrl, waitUntil, params.timeoutMs);
+        const loadState = await createTabReadyWaiter(tab.id, targetUrl, waitUntil, params.timeoutMs, { expectNavigation: false }).promise;
         const finalTab = await browser.tabs.get(tab.id).catch(() => tab);
         result = {
           tabId: tab.id,
@@ -683,7 +702,7 @@ async function handleRpc(req) {
         const firstTab = win.tabs?.[0];
         if (firstTab?.id !== undefined) {
           tabLastActivity.set(firstTab.id, Date.now());
-          await waitForTabReady(firstTab.id, targetUrl, waitUntil, params.timeoutMs);
+          await createTabReadyWaiter(firstTab.id, targetUrl, waitUntil, params.timeoutMs, { expectNavigation: false }).promise;
         }
         result = {
           windowId: win.id,
@@ -710,11 +729,17 @@ async function handleRpc(req) {
             isSameDocHashOnly = u1.origin === u2.origin && u1.pathname === u2.pathname && u1.search === u2.search && u1.hash !== u2.hash;
           }
         } catch {}
-        const waitPromise = isSameDocHashOnly
-          ? Promise.resolve({ loaded: true, status: 'commit' })
-          : waitForTabReady(params.tabId, params.url, waitUntil, params.timeoutMs, { expectNavigation: true });
-        const updatedTab = await browser.tabs.update(params.tabId, { url: params.url });
-        const loadState = await waitPromise;
+        const waiter = isSameDocHashOnly
+          ? { promise: Promise.resolve({ loaded: true, status: 'commit' }), cancel() {} }
+          : createTabReadyWaiter(params.tabId, params.url, waitUntil, params.timeoutMs, { expectNavigation: true });
+        let updatedTab;
+        try {
+          updatedTab = await browser.tabs.update(params.tabId, { url: params.url });
+        } catch (navUpdateErr) {
+          waiter.cancel('update_failed');
+          throw navUpdateErr;
+        }
+        const loadState = await waiter.promise;
         const finalTab = await browser.tabs.get(params.tabId).catch(() => updatedTab);
         tabLastActivity.set(params.tabId, Date.now());
         result = {
@@ -1144,24 +1169,48 @@ function scheduleReconnect() {
   }, wait);
 }
 
-function waitForTabReady(tabId, targetUrl, waitUntil = 'load', timeoutMs = 15_000, options = {}) {
+function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 15_000, options = {}) {
   if (waitUntil === 'commit' || !/^https?:\/\//i.test(String(targetUrl ?? ''))) {
-    return Promise.resolve({ loaded: true, status: 'commit' });
+    return { promise: Promise.resolve({ loaded: true, status: 'commit' }), cancel() {} };
   }
   const expectNavigation = Boolean(options.expectNavigation);
   const maxWait = clampInt(timeoutMs, 15_000, 100, 30_000);
-  const hasWebNavCompleted = Boolean(browser.webNavigation?.onCompleted);
-  return new Promise((resolve) => {
-    let settled = false;
-    let sawNewNavigation = !expectNavigation;
+  const hasWebNav = Boolean(browser.webNavigation?.onCompleted);
+  const seq = nextNavWaitSeq++;
+
+  // Supersede any overlapping in-flight waiter on the same tab so two navigations never resolve on one document!
+  const prior = activeNavWaiters.get(tabId);
+  if (prior) {
+    prior.cancel('superseded');
+  }
+
+  let settled = false;
+  let cancelFn = () => {};
+
+  const promise = new Promise((resolve) => {
+    // State machine:
+    //  - expectNavigation=true: 'awaiting_start' -> 'started' (onBeforeNavigate for target) -> 'committed' (onCommitted) -> done
+    //    (prevents a previous in-flight document's DOMContentLoaded/onCompleted from satisfying the new navigation!)
+    //  - expectNavigation=false (fresh tabs.create): starts at 'committed' because create() already initiated loading.
+    let phase = expectNavigation ? 'awaiting_start' : 'committed';
+    let trackedUrl = '';
+    let canonicalTarget = '';
+    try { canonicalTarget = new URL(String(targetUrl)).href; } catch {}
+    const hasBeforeNav = Boolean(browser.webNavigation?.onBeforeNavigate);
     let timer = null;
 
     const finish = (outcome) => {
       if (settled) return;
       settled = true;
       if (timer !== null) clearTimeout(timer);
+      if (activeNavWaiters.get(tabId)?.seq === seq) {
+        activeNavWaiters.delete(tabId);
+      }
       browser.tabs.onUpdated.removeListener(onUpdated);
       browser.tabs.onRemoved.removeListener(onRemoved);
+      if (browser.webNavigation?.onBeforeNavigate) {
+        browser.webNavigation.onBeforeNavigate.removeListener(onBeforeNav);
+      }
       if (browser.webNavigation?.onCommitted) {
         browser.webNavigation.onCommitted.removeListener(onCommitted);
       }
@@ -1177,47 +1226,70 @@ function waitForTabReady(tabId, targetUrl, waitUntil = 'load', timeoutMs = 15_00
       resolve(outcome);
     };
 
+    cancelFn = (reason = 'cancelled') => finish({ loaded: false, status: reason });
+    activeNavWaiters.set(tabId, { seq, cancel: cancelFn });
+
+    const onBeforeNav = (details) => {
+      if (details.tabId !== tabId || details.frameId !== 0) return;
+      if (!details.url || details.url === 'about:blank') return;
+      let detailCanonical = details.url;
+      try { detailCanonical = new URL(details.url).href; } catch {}
+      if (phase === 'awaiting_start' && (!canonicalTarget || detailCanonical === canonicalTarget)) {
+        phase = 'started';
+        trackedUrl = details.url;
+      }
+    };
+
     const onCommitted = (details) => {
       if (details.tabId !== tabId || details.frameId !== 0) return;
-      sawNewNavigation = true;
+      if (!details.url || details.url === 'about:blank') return;
+      // Require onBeforeNavigate for our requested navigation before accepting onCommitted (blocks stale prior-doc commits!)
+      if (phase === 'awaiting_start' && hasBeforeNav) return;
+      phase = 'committed';
+      trackedUrl = details.url;
     };
 
     const onDcl = (details) => {
       if (details.tabId !== tabId || details.frameId !== 0) return;
-      sawNewNavigation = true;
-      if (waitUntil === 'domcontentloaded' && details.url && details.url !== 'about:blank') {
+      if (!details.url || details.url === 'about:blank') return;
+      // Ignore DOMContentLoaded from a previous in-flight document before our requested navigation committed!
+      if (phase !== 'committed') return;
+      if (waitUntil === 'domcontentloaded') {
         finish({ loaded: true, status: 'domcontentloaded', url: details.url });
       }
     };
 
-    // Prefer top-level webNavigation.onCompleted (frameId === 0) so we NEVER resolve prematurely
-    // on transient tabs.onUpdated status transitions before the new DOM finishes parsing!
     const onNavCompleted = (details) => {
       if (details.tabId !== tabId || details.frameId !== 0) return;
-      if (waitUntil === 'load' && sawNewNavigation && details.url && details.url !== 'about:blank') {
+      if (!details.url || details.url === 'about:blank') return;
+      if (phase !== 'committed') return;
+      if (waitUntil === 'load') {
         finish({ loaded: true, status: 'complete', url: details.url });
       }
     };
 
     const onUpdated = (tid, info, tab) => {
       if (tid !== tabId) return;
-      if (info.status === 'loading') {
-        sawNewNavigation = true;
-        return;
-      }
-      if (!hasWebNavCompleted && waitUntil === 'load' && info.status === 'complete' && sawNewNavigation && tab?.url && tab.url !== 'about:blank') {
-        finish({ loaded: true, status: 'complete', url: tab.url });
+      if (!hasWebNav) {
+        if (info.status === 'loading') {
+          phase = 'committed';
+          return;
+        }
+        if (waitUntil === 'load' && info.status === 'complete' && phase === 'committed' && tab?.url && tab.url !== 'about:blank') {
+          finish({ loaded: true, status: 'complete', url: tab.url });
+        }
       }
     };
 
     const onNavErr = (details) => {
       if (details.tabId !== tabId || details.frameId !== 0) return;
-      // Gecko routinely emits NS_BINDING_ABORTED (2152398850) or errors for superseded about:blank
-      // transitions when tabs.update starts a new navigation; ignore those and wait for the real load!
       if (!details.url || details.url === 'about:blank') return;
       const errStr = String(details.error ?? '');
-      if (/2152398850|NS_BINDING_ABORTED|ABORT/i.test(errStr)) return;
-      finish({ loaded: false, status: 'error', error: errStr });
+      const isAbort = /2152398850|NS_BINDING_ABORTED|ABORT/i.test(errStr);
+      // Only ignore NS_BINDING_ABORTED from a superseded prior document BEFORE our requested navigation started!
+      if (isAbort && phase === 'awaiting_start') return;
+      if (isAbort && trackedUrl && details.url !== trackedUrl) return;
+      finish({ loaded: false, status: isAbort ? 'aborted' : 'error', error: errStr });
     };
 
     const onRemoved = (tid) => {
@@ -1226,6 +1298,9 @@ function waitForTabReady(tabId, targetUrl, waitUntil = 'load', timeoutMs = 15_00
 
     browser.tabs.onUpdated.addListener(onUpdated);
     browser.tabs.onRemoved.addListener(onRemoved);
+    if (browser.webNavigation?.onBeforeNavigate) {
+      browser.webNavigation.onBeforeNavigate.addListener(onBeforeNav);
+    }
     if (browser.webNavigation?.onCommitted) {
       browser.webNavigation.onCommitted.addListener(onCommitted);
     }
@@ -1250,6 +1325,8 @@ function waitForTabReady(tabId, targetUrl, waitUntil = 'load', timeoutMs = 15_00
       }).catch(() => {});
     }
   });
+
+  return { promise, cancel: cancelFn };
 }
 
 async function connectNativeHost() {

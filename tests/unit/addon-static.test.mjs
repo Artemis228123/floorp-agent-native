@@ -42,6 +42,10 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(apiSource, /PROTECTED_PREF_PREFIX\s*=\s*'extensions\.agentNative\.'/, 'api.js must protect extensions.agentNative.* prefs from RPC writes');
   assert.match(apiSource, /\[REDACTED_CONTROL_PLANE_CONFIG\]/, 'api.js must redact directHostConfig from pref reads');
   assert.match(apiSource, /Subprocess\.call/, 'api.js must support zero-registry direct native host via Subprocess.sys.mjs');
+  assert.match(apiSource, /MAX_DIRECT_QUEUE_BYTES/, 'api.js must enforce bounded direct-host write queue bytes and backpressure');
+  assert.match(apiSource, /#directConnectSeq/, 'api.js must guard connectDirectHost against concurrent spawn races');
+  assert.match(apiSource, /raw\.startsWith\('\['\)/, 'api.js must parse JSON-array allowedAddonDirs safely');
+  assert.match(apiSource, /getBrowserInfo\s*:/, 'api.js must expose getBrowserInfo with product, version, and launchNonce');
   assert.match(apiSource, /onShutdown\(\)/, 'api.js must clean up window actors and resource substitution onShutdown');
   assert.match(apiSource, /unregisterWindowActor/, 'api.js must unregister window actors');
   assert.match(apiSource, /Services\.prefs/, 'api.js must expose native Services.prefs');
@@ -119,10 +123,13 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(bgSource, /const fixedMarker = \(entry\) => \(\{[\s\S]{0,400}Number\.isSafeInteger\(entry\._tabId\) && entry\._tabId >= 0/, 'background.js fixedMarker must independently enforce safe non-negative tabId');
   assert.doesNotMatch(bgSource, /item\.byteSize/, 'background.js har.clear must sum item.bytes (never undefined item.byteSize)');
   assert.match(bgSource, /case 'page\.peekSnapshot':[\s\S]*?unavailable: true/, 'background.js page.peekSnapshot must stay passive on cold cache');
-  assert.match(bgSource, /function waitForTabReady/, 'background.js must wait for real HTTP tab load readiness');
+  assert.match(bgSource, /function createTabReadyWaiter/, 'background.js must correlate per-tab HTTP load readiness');
+  assert.match(bgSource, /activeNavWaiters/, 'background.js must supersede overlapping navigation waiters cleanly');
   assert.match(bgSource, /expectNavigation:\s*true/, 'background.js tabs.navigate must require a fresh navigation transition before resolving load');
+  assert.match(bgSource, /webNavigation\?\.onBeforeNavigate/, 'background.js must gate commits on onBeforeNavigate for the requested navigation');
   assert.match(bgSource, /webNavigation\?\.onCompleted/, 'background.js waitForTabReady must use top-level webNavigation.onCompleted');
-  assert.match(bgSource, /NS_BINDING_ABORTED/, 'background.js waitForTabReady must ignore transient NS_BINDING_ABORTED/about:blank navigation errors');
+  assert.match(bgSource, /NS_BINDING_ABORTED/, 'background.js waitForTabReady must handle NS_BINDING_ABORTED transitions accurately');
+  assert.match(bgSource, /waiter\.cancel\('update_failed'\)/, 'background.js must cancel navigation waiter if tabs.update throws');
   assert.match(bgSource, /hasDirectHostConfig/, 'background.js must auto-select direct host transport when configured');
   assert.match(bgSource, /extensions\.agentNative\./, 'background.js prefs.restore must skip protected control-plane prefs');
 
