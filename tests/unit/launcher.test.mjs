@@ -519,6 +519,100 @@ test('addon/background.js createTabReadyWaiter handles stale prior-doc DOMConten
   const rFresh = await wFresh.promise;
   assert.equal(rFresh.loaded, true);
   assert.equal(rFresh.url, 'https://site.example/expected');
+
+  // 8. While in 'started', about:blank in onBeforeNavigate (or onCommitted) supersedes immediately
+  //    (whereas about:blank during 'awaiting_start' is ignored!)
+  const wBlankStarted = sandbox.__createTabReadyWaiter(15, 'https://site.example/http-start', 'load', 3000);
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 15, frameId: 0, url: 'about:blank' }); // awaiting_start -> ignored
+  mockBrowser.webNavigation.onCommitted.emit({ tabId: 15, frameId: 0, url: 'about:blank', documentId: 'init-blank' }); // awaiting_start -> ignored
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 15, frameId: 0, url: 'https://site.example/http-start' }); // -> started
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 15, frameId: 0, url: 'about:blank' }); // replacement during started -> superseded!
+  assert.equal((await wBlankStarted.promise).status, 'superseded');
+
+  const wBlankCommit = sandbox.__createTabReadyWaiter(16, 'https://site.example/http-start2', 'load', 3000);
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 16, frameId: 0, url: 'https://site.example/http-start2' });
+  mockBrowser.webNavigation.onCommitted.emit({ tabId: 16, frameId: 0, url: 'about:blank', documentId: 'rep-blank' });
+  assert.equal((await wBlankCommit.promise).status, 'superseded');
+});
+
+test('addon/background.js refuses tabs.update on blank-tracker timeout and fails closed when webNavigation events are unavailable', async () => {
+  const makeEvent = () => {
+    const set = new Set();
+    return {
+      addListener(fn) { set.add(fn); },
+      removeListener(fn) { set.delete(fn); },
+      emit(...args) { for (const fn of [...set]) fn(...args); },
+    };
+  };
+  let now = 0;
+  let nextTid = 1;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTid++;
+    timers.set(id, { fn, due: now + ms });
+    return id;
+  };
+  const fakeClearTimeout = (id) => { timers.delete(id); };
+  const advanceMs = (delta) => {
+    now += delta;
+    while (true) {
+      const ready = [...timers.entries()].filter(([, t]) => t.due <= now).sort((a, b) => a[1].due - b[1].due);
+      if (ready.length === 0) break;
+      const [id, entry] = ready[0];
+      timers.delete(id);
+      entry.fn();
+    }
+  };
+
+  let tabUpdateCalls = 0;
+  const mockBrowserA = {
+    webRequest: { onBeforeRequest: makeEvent(), onBeforeSendHeaders: makeEvent(), onBeforeRedirect: makeEvent(), onHeadersReceived: makeEvent(), onCompleted: makeEvent(), onErrorOccurred: makeEvent() },
+    tabs: {
+      onRemoved: makeEvent(),
+      onUpdated: makeEvent(),
+      async query() { return []; },
+      async create(spec) { return { id: 42, windowId: 1, url: spec.url, cookieStoreId: 'firefox-default', active: false }; },
+      async update() { tabUpdateCalls++; return { id: 42, windowId: 1, url: 'https://site.example/never', cookieStoreId: 'firefox-default', active: false }; },
+      async get() { return { id: 42, windowId: 1, url: 'about:blank', cookieStoreId: 'firefox-default', active: false }; },
+    },
+    webNavigation: { onBeforeNavigate: makeEvent(), onCommitted: makeEvent(), onDOMContentLoaded: makeEvent(), onCompleted: makeEvent(), onErrorOccurred: makeEvent() },
+    runtime: { onMessage: makeEvent(), connectNative() { throw new Error('offline'); } },
+    agentNative: { registerActors() { return new Promise(() => {}); }, async hasDirectHostConfig() { return false; } },
+  };
+  const bgCode = readFileSync(path.join(ROOT, 'addon', 'background.js'), 'utf8');
+  const sbA = { browser: mockBrowserA, TextEncoder, TextDecoder, URL, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, console: { log() {}, error() {}, warn() {} } };
+  vm.createContext(sbA);
+  vm.runInContext(`${bgCode}\nthis.__handleRpc = handleRpc;`, sbA);
+
+  // 1. Fresh tabs.open where initial about:blank NEVER completes -> times out without calling tabs.update!
+  const openPromise = sbA.__handleRpc({ id: 1, method: 'tabs.open', params: { url: 'https://site.example/target', waitUntil: 'load' } });
+  for (let tick = 0; tick < 20 && timers.size === 0; tick++) {
+    await Promise.resolve();
+  }
+  assert.equal(timers.size, 1, 'blank tracker timeout must be armed before advancing fake clock');
+  advanceMs(1600);
+  const openRes = await openPromise;
+  assert.equal(tabUpdateCalls, 0, 'tabs.update MUST NOT be called when initial blank completion is never observed');
+  assert.equal(openRes.result?.loadStatus, 'timeout');
+
+  // 2. When webNavigation.onCompleted is unavailable, tabs.onUpdated alone CANNOT satisfy a tracked HTTP load!
+  const mockBrowserNoWn = {
+    webRequest: { onBeforeRequest: makeEvent(), onBeforeSendHeaders: makeEvent(), onBeforeRedirect: makeEvent(), onHeadersReceived: makeEvent(), onCompleted: makeEvent(), onErrorOccurred: makeEvent() },
+    tabs: { onRemoved: makeEvent(), onUpdated: makeEvent(), async get() { return { status: 'complete', url: 'https://site.example/x' }; } },
+    webNavigation: { onCommitted: makeEvent() }, // missing onBeforeNavigate & onCompleted!
+    runtime: { onMessage: makeEvent(), connectNative() { throw new Error('offline'); } },
+    agentNative: { registerActors() { return new Promise(() => {}); }, async hasDirectHostConfig() { return false; } },
+  };
+  const sbB = { browser: mockBrowserNoWn, TextEncoder, TextDecoder, URL, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, console: { log() {}, error() {}, warn() {} } };
+  vm.createContext(sbB);
+  vm.runInContext(`${bgCode}\nthis.__createTabReadyWaiter = createTabReadyWaiter;`, sbB);
+
+  const wUnavail = sbB.__createTabReadyWaiter(50, 'https://site.example/x', 'load', 3000);
+  mockBrowserNoWn.tabs.onUpdated.emit(50, { status: 'loading' }, { url: 'https://site.example/x' });
+  mockBrowserNoWn.tabs.onUpdated.emit(50, { status: 'complete' }, { url: 'https://site.example/x' });
+  const rUnavail = await wUnavail.promise;
+  assert.equal(rUnavail.loaded, false, 'tabs.onUpdated alone must never satisfy a tracked HTTP load without webNavigation');
+  assert.equal(rUnavail.status, 'unavailable');
 });
 
 test('addon/background.js createTabReadyWaiter pre-commit abort debounce with deterministic fake timers', async () => {
