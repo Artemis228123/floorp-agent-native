@@ -434,6 +434,44 @@ export async function terminateProcessGroupPosix(pgid, options = {}) {
   );
 }
 
+export async function cleanupLauncherResources(state) {
+  const {
+    proc,
+    procExited,
+    exitWaitPromise,
+    profileDir,
+    ephemeralProfile,
+    keepProfile,
+    readyDir,
+    platform = process.platform,
+    terminatePosixFn = terminateProcessGroupPosix,
+  } = state;
+
+  if (proc && proc.pid) {
+    if (platform === 'win32') {
+      if (!procExited && proc.exitCode === null) {
+        try {
+          execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+        } catch {
+          try { proc.kill('SIGKILL'); } catch {}
+        }
+      }
+      await Promise.race([exitWaitPromise, new Promise(r => setTimeout(r, 2500))]);
+    } else {
+      // Gate profile directory deletion strictly on confirmed ESRCH process-group termination!
+      await terminatePosixFn(proc.pid, { profileDir });
+      await Promise.race([exitWaitPromise, new Promise(r => setTimeout(r, 500))]);
+    }
+  }
+  if (readyDir) {
+    try { rmSync(readyDir, { recursive: true, force: true }); } catch {}
+  }
+  if (profileDir && ephemeralProfile && keepProfile !== true) {
+    await new Promise(r => setTimeout(r, 250));
+    try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
 export async function launchGeckoBrowser(options = {}) {
   const repoRoot = path.resolve(options.repoRoot ?? DEFAULT_REPO_ROOT);
   const addonDir = path.join(repoRoot, 'addon');
@@ -502,31 +540,15 @@ export async function launchGeckoBrowser(options = {}) {
 
   const close = () => {
     if (closePromise) return closePromise;
-    closePromise = (async () => {
-      if (proc && proc.pid) {
-        if (process.platform === 'win32') {
-          if (!procExited && proc.exitCode === null) {
-            try {
-              execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
-            } catch {
-              try { proc.kill('SIGKILL'); } catch {}
-            }
-          }
-          await Promise.race([exitWaitPromise, new Promise(r => setTimeout(r, 2500))]);
-        } else {
-          // Gate profile directory deletion strictly on confirmed ESRCH process-group termination!
-          await terminateProcessGroupPosix(proc.pid, { profileDir });
-          await Promise.race([exitWaitPromise, new Promise(r => setTimeout(r, 500))]);
-        }
-      }
-      if (readyDir) {
-        try { rmSync(readyDir, { recursive: true, force: true }); } catch {}
-      }
-      if (profileDir && ephemeralProfile && options.keepProfile !== true) {
-        await new Promise(r => setTimeout(r, 250));
-        try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
-      }
-    })();
+    closePromise = cleanupLauncherResources({
+      proc,
+      procExited,
+      exitWaitPromise,
+      profileDir,
+      ephemeralProfile,
+      keepProfile: options.keepProfile === true,
+      readyDir,
+    });
     return closePromise;
   };
 

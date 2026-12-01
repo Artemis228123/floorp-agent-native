@@ -22,6 +22,7 @@ import { defaultIpcEndpoint, sendIpcRequest, startIpcDaemon, validateAuthToken }
 import {
   assertNotPrimaryProfileDir,
   buildXpiBuffer,
+  cleanupLauncherResources,
   crc32,
   discoverGeckoBinaries,
   launchGeckoBrowser,
@@ -472,15 +473,127 @@ test('addon/background.js createTabReadyWaiter handles stale prior-doc DOMConten
   assert.equal(mockBrowser.webNavigation.onCompleted.size(), 0);
 
   // 4. Second top-level document committing before the first finishes MUST supersede (NEVER report success for doc B!)
-  const wDocA = sandbox.__createTabReadyWaiter(11, 'https://site.example/doc-a', 'load', 3000, { expectNavigation: true });
+  const wDocA = sandbox.__createTabReadyWaiter(11, 'https://site.example/doc-a', 'load', 3000);
   mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 11, frameId: 0, url: 'https://site.example/doc-a' });
   mockBrowser.webNavigation.onCommitted.emit({ tabId: 11, frameId: 0, url: 'https://site.example/doc-a', documentId: 'doc-A' });
-  // Second document commits and completes on the same tab before doc-A ever completes:
   mockBrowser.webNavigation.onCommitted.emit({ tabId: 11, frameId: 0, url: 'https://site.example/doc-b', documentId: 'doc-B' });
   mockBrowser.webNavigation.onCompleted.emit({ tabId: 11, frameId: 0, url: 'https://site.example/doc-b', documentId: 'doc-B' });
   const rDocA = await wDocA.promise;
   assert.equal(rDocA.loaded, false, 'waiter bound to doc-A must NOT report loaded:true when doc-B commits and completes');
   assert.equal(rDocA.status, 'superseded');
+
+  // 5. Different-URL onBeforeNavigate while in 'started' supersedes cleanly (does NOT accept replacement doc!)
+  const wDiff = sandbox.__createTabReadyWaiter(12, 'https://site.example/wanted', 'load', 3000);
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 12, frameId: 0, url: 'https://site.example/wanted' });
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 12, frameId: 0, url: 'https://site.example/other' });
+  mockBrowser.webNavigation.onCommitted.emit({ tabId: 12, frameId: 0, url: 'https://site.example/other', documentId: 'doc-other' });
+  mockBrowser.webNavigation.onCompleted.emit({ tabId: 12, frameId: 0, url: 'https://site.example/other', documentId: 'doc-other' });
+  const rDiff = await wDiff.promise;
+  assert.equal(rDiff.loaded, false);
+  assert.equal(rDiff.status, 'superseded');
+
+  // 6. about:blank commit AFTER commit supersedes cleanly (checked BEFORE filtering about:blank!),
+  // while out-of-order pre-swap onBeforeNavigate / mismatched-documentId NS_BINDING_ABORTED after commit are ignored!
+  const wBlank = sandbox.__createTabReadyWaiter(13, 'https://site.example/live', 'load', 3000);
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 13, frameId: 0, url: 'https://site.example/live' });
+  mockBrowser.webNavigation.onCommitted.emit({ tabId: 13, frameId: 0, url: 'https://site.example/live', documentId: 'doc-live' });
+  // Out-of-order pre-swap events from old Fission process must NOT abort/supersede committed doc-live:
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 13, frameId: 0, url: 'about:blank' });
+  mockBrowser.webNavigation.onErrorOccurred.emit({ tabId: 13, frameId: 0, url: 'https://site.example/live', documentId: 'old-pre-swap-doc', error: 'Error code 2152398850' });
+  // Genuine replacement commit to about:blank DOES supersede immediately:
+  mockBrowser.webNavigation.onCommitted.emit({ tabId: 13, frameId: 0, url: 'about:blank', documentId: 'doc-blank-2' });
+  assert.equal((await wBlank.promise).status, 'superseded');
+
+  // 7. Replacement document completing BEFORE requested target URL starts is ignored (fresh-tab protection)
+  const wFresh = sandbox.__createTabReadyWaiter(14, 'https://site.example/expected', 'load', 3000);
+  let freshSettled = false;
+  wFresh.promise.then(() => { freshSettled = true; });
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 14, frameId: 0, url: 'https://site.example/unrelated' });
+  mockBrowser.webNavigation.onCommitted.emit({ tabId: 14, frameId: 0, url: 'https://site.example/unrelated', documentId: 'doc-unrel' });
+  mockBrowser.webNavigation.onCompleted.emit({ tabId: 14, frameId: 0, url: 'https://site.example/unrelated', documentId: 'doc-unrel' });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(freshSettled, false, 'unrelated document completing before requested URL starts must not settle waiter');
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 14, frameId: 0, url: 'https://site.example/expected' });
+  mockBrowser.webNavigation.onCommitted.emit({ tabId: 14, frameId: 0, url: 'https://site.example/expected', documentId: 'doc-exp' });
+  mockBrowser.webNavigation.onCompleted.emit({ tabId: 14, frameId: 0, url: 'https://site.example/expected', documentId: 'doc-exp' });
+  const rFresh = await wFresh.promise;
+  assert.equal(rFresh.loaded, true);
+  assert.equal(rFresh.url, 'https://site.example/expected');
+});
+
+test('addon/background.js createTabReadyWaiter pre-commit abort debounce with deterministic fake timers', async () => {
+  const makeEvent = () => {
+    const set = new Set();
+    return {
+      addListener(fn) { set.add(fn); },
+      removeListener(fn) { set.delete(fn); },
+      emit(...args) { for (const fn of [...set]) fn(...args); },
+    };
+  };
+  let now = 0;
+  let nextTid = 1;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTid++;
+    timers.set(id, { fn, due: now + ms });
+    return id;
+  };
+  const fakeClearTimeout = (id) => { timers.delete(id); };
+  const advanceMs = (delta) => {
+    now += delta;
+    while (true) {
+      const ready = [...timers.entries()].filter(([, t]) => t.due <= now).sort((a, b) => a[1].due - b[1].due);
+      if (ready.length === 0) break;
+      const [id, entry] = ready[0];
+      timers.delete(id);
+      entry.fn();
+    }
+  };
+
+  const mockBrowser = {
+    webRequest: { onBeforeRequest: makeEvent(), onBeforeSendHeaders: makeEvent(), onBeforeRedirect: makeEvent(), onHeadersReceived: makeEvent(), onCompleted: makeEvent(), onErrorOccurred: makeEvent() },
+    tabs: { onRemoved: makeEvent(), onUpdated: makeEvent(), async get() { return { status: 'loading', url: 'about:blank' }; } },
+    webNavigation: { onBeforeNavigate: makeEvent(), onCommitted: makeEvent(), onDOMContentLoaded: makeEvent(), onCompleted: makeEvent(), onErrorOccurred: makeEvent() },
+    runtime: { onMessage: makeEvent(), connectNative() { throw new Error('offline'); } },
+    agentNative: { registerActors() { return new Promise(() => {}); }, async hasDirectHostConfig() { return false; } },
+  };
+  const bgCode = readFileSync(path.join(ROOT, 'addon', 'background.js'), 'utf8');
+  const sandbox = { browser: mockBrowser, TextEncoder, TextDecoder, URL, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, console: { log() {}, error() {}, warn() {} } };
+  vm.createContext(sandbox);
+  vm.runInContext(`${bgCode}\nthis.__createTabReadyWaiter = createTabReadyWaiter;`, sandbox);
+
+  // Case A: Genuine pre-commit abort settles cleanly at 1000ms Fission grace expiry
+  const wAbort = sandbox.__createTabReadyWaiter(21, 'https://site.example/a', 'load', 5000);
+  let abortRes = null;
+  wAbort.promise.then(r => { abortRes = r; });
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 21, frameId: 0, url: 'https://site.example/a' });
+  mockBrowser.webNavigation.onErrorOccurred.emit({ tabId: 21, frameId: 0, url: 'https://site.example/a', error: 'Error code 2152398850' });
+  advanceMs(900);
+  await Promise.resolve();
+  assert.equal(abortRes, null, 'must still wait inside 1000ms Fission grace window');
+  advanceMs(150);
+  assert.equal((await wAbort.promise).status, 'aborted');
+
+  // Case B: Commit arriving within 1000ms grace cancels abort timer and completes cleanly
+  const wGraceCommit = sandbox.__createTabReadyWaiter(22, 'https://site.example/b', 'load', 5000);
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 22, frameId: 0, url: 'https://site.example/b' });
+  mockBrowser.webNavigation.onErrorOccurred.emit({ tabId: 22, frameId: 0, url: 'https://site.example/b', error: 'NS_BINDING_ABORTED' });
+  advanceMs(100);
+  mockBrowser.webNavigation.onCommitted.emit({ tabId: 22, frameId: 0, url: 'https://site.example/b', documentId: 'doc-b' });
+  advanceMs(1200);
+  mockBrowser.webNavigation.onCompleted.emit({ tabId: 22, frameId: 0, url: 'https://site.example/b', documentId: 'doc-b' });
+  assert.equal((await wGraceCommit.promise).status, 'complete');
+
+  // Case C: Fission process-swap onBeforeNavigate restart cancels original 1000ms timer even if completion arrives at +1200ms
+  const wSwap = sandbox.__createTabReadyWaiter(23, 'https://site.example/c', 'load', 5000);
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 23, frameId: 0, url: 'https://site.example/c' });
+  mockBrowser.webNavigation.onErrorOccurred.emit({ tabId: 23, frameId: 0, url: 'https://site.example/c', error: 'Error code 2152398850' });
+  advanceMs(50);
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 23, frameId: 0, url: 'https://site.example/c' });
+  advanceMs(1200);
+  mockBrowser.webNavigation.onCommitted.emit({ tabId: 23, frameId: 0, url: 'https://site.example/c', documentId: 'doc-c' });
+  mockBrowser.webNavigation.onCompleted.emit({ tabId: 23, frameId: 0, url: 'https://site.example/c', documentId: 'doc-c' });
+  assert.equal((await wSwap.promise).status, 'complete');
 });
 
 test('addon/experiment/api.js enforces bounded direct-host write queue backpressure and disconnects stalled hosts cleanly', async () => {
@@ -717,6 +830,16 @@ test('sendIpcRequest enforces mandatory mutual HMAC-SHA256 (rejects raw-token by
     assert.equal(okReply.result?.ok, true);
     assert.equal(dispatchCount, 1);
     assert.equal(tappedWire.join('').includes(secretToken), false, 'successful authenticated exchange must transmit ZERO raw authToken bytes on the wire');
+
+    // 2c. Unauthenticated sendIpcRequest (options.authToken omitted) MUST ALSO strip any top-level request.authToken before hitting the wire!
+    tappedWire.length = 0;
+    const unauthReply = await sendIpcRequest(
+      proxyEp,
+      { jsonrpc: '2.0', id: 89, method: METHODS.HEALTH, params: {}, authToken: 'LEAK-DIRECT-PATH-SECRET' },
+      { timeoutMs: 3000 },
+    );
+    assert.equal(unauthReply.error?.code, ERROR_CODES.AUTH_REQUIRED);
+    assert.equal(tappedWire.join('').includes('LEAK-DIRECT-PATH-SECRET'), false, 'direct unauthenticated path must strip caller-supplied top-level authToken before writing to socket');
   } finally {
     await new Promise(r => proxy.close(() => r()));
     await daemon.close();
@@ -725,26 +848,64 @@ test('sendIpcRequest enforces mandatory mutual HMAC-SHA256 (rejects raw-token by
     }
   }
 
-  // 3. Deterministic POSIX teardown test: group remaining alive after SIGKILL throws and preserves profile dir!
+  // 3. Deterministic POSIX teardown through cleanupLauncherResources: group surviving SIGKILL throws AND preserves profileDir!
   const preservedProfile = mkdtempSync(path.join(tmpdir(), 'posix-preserve-'));
+  const cleanedProfile = mkdtempSync(path.join(tmpdir(), 'posix-clean-'));
   try {
     const signals = [];
     await assert.rejects(
-      terminateProcessGroupPosix(99999, {
+      cleanupLauncherResources({
+        proc: { pid: 99999, exitCode: null, kill() {} },
+        procExited: false,
+        exitWaitPromise: new Promise(() => {}),
         profileDir: preservedProfile,
-        termGraceMs: 40,
-        killGraceMs: 40,
-        pollIntervalMs: 10,
-        killFn(pid, sig) {
-          if (sig !== 0) signals.push({ pid, sig });
-          // Simulate group surviving SIGTERM and SIGKILL
-          return undefined;
-        },
+        ephemeralProfile: true,
+        keepProfile: false,
+        readyDir: null,
+        platform: 'linux',
+        terminatePosixFn: (pgid, opts) => terminateProcessGroupPosix(pgid, {
+          ...opts,
+          termGraceMs: 40,
+          killGraceMs: 40,
+          pollIntervalMs: 10,
+          killFn(pid, sig) {
+            if (sig !== 0) signals.push({ pid, sig });
+            return undefined; // Simulate group surviving SIGTERM and SIGKILL
+          },
+        }),
       }),
       /remained alive after SIGKILL.*preserving profile directory/i,
     );
     assert.deepEqual(signals, [{ pid: -99999, sig: 'SIGTERM' }, { pid: -99999, sig: 'SIGKILL' }]);
-    assert.equal(existsSync(preservedProfile), true, 'profile directory must remain preserved when process group survives SIGKILL');
+    assert.equal(existsSync(preservedProfile), true, 'cleanupLauncherResources MUST preserve profileDir when process group survives SIGKILL');
+
+    // Whereas confirmed ESRCH termination DOES delete the ephemeral profile cleanly!
+    let killed = false;
+    await cleanupLauncherResources({
+      proc: { pid: 77777, exitCode: 0, kill() {} },
+      procExited: true,
+      exitWaitPromise: Promise.resolve(),
+      profileDir: cleanedProfile,
+      ephemeralProfile: true,
+      keepProfile: false,
+      readyDir: null,
+      platform: 'linux',
+      terminatePosixFn: (pgid, opts) => terminateProcessGroupPosix(pgid, {
+        ...opts,
+        termGraceMs: 30,
+        killGraceMs: 50,
+        pollIntervalMs: 10,
+        killFn(_pid, sig) {
+          if (sig === 'SIGKILL') killed = true;
+          if (sig === 0 && killed) {
+            const err = new Error('No such process');
+            err.code = 'ESRCH';
+            throw err;
+          }
+        },
+      }),
+    });
+    assert.equal(existsSync(cleanedProfile), false, 'cleanupLauncherResources must remove ephemeral profile once ESRCH confirms group exit');
 
     // Unexpected probe error (e.g. EIO) must surface instead of being treated as ESRCH!
     await assert.rejects(
@@ -762,24 +923,8 @@ test('sendIpcRequest enforces mandatory mutual HMAC-SHA256 (rejects raw-token by
       }),
       /Unexpected error probing POSIX process group/i,
     );
-
-    // Normal escalation SIGTERM -> alive -> SIGKILL -> ESRCH succeeds cleanly
-    let killed = false;
-    const escRes = await terminateProcessGroupPosix(77777, {
-      termGraceMs: 30,
-      killGraceMs: 50,
-      pollIntervalMs: 10,
-      killFn(_pid, sig) {
-        if (sig === 'SIGKILL') killed = true;
-        if (sig === 0 && killed) {
-          const err = new Error('No such process');
-          err.code = 'ESRCH';
-          throw err;
-        }
-      },
-    });
-    assert.deepEqual(escRes, { terminated: true, escalated: true });
   } finally {
     rmSync(preservedProfile, { recursive: true, force: true });
+    rmSync(cleanedProfile, { recursive: true, force: true });
   }
 });

@@ -487,6 +487,8 @@ export async function sendIpcRequest(endpoint, request, options = {}) {
     : clampFiniteInt(options.timeoutMs, 10_000, 100, 120_000, 'timeoutMs');
   const rawToken = typeof options === 'object' ? options.authToken : undefined;
   const authToken = rawToken !== undefined && rawToken !== '' ? validateAuthToken(rawToken, 'authToken') : undefined;
+  // ALWAYS strip any caller-supplied top-level authToken from the outgoing request on BOTH authenticated and unauthenticated paths!
+  const { authToken: _strippedAuthToken, ...cleanRequest } = (request && typeof request === 'object' ? request : {});
 
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(endpoint);
@@ -516,7 +518,7 @@ export async function sendIpcRequest(endpoint, request, options = {}) {
         // Mutual challenge-response: authenticate the peer BEFORE sending any credential or RPC payload!
         socket.write(`${JSON.stringify({ __ipc_handshake: true, clientNonce })}\n`);
       } else {
-        socket.write(`${JSON.stringify(request)}\n`);
+        socket.write(`${JSON.stringify(cleanRequest)}\n`);
       }
     });
     socket.on('data', (chunk) => {
@@ -554,7 +556,6 @@ export async function sendIpcRequest(endpoint, request, options = {}) {
             return;
           }
           const clientProof = hmacProof(authToken, 'client', clientNonce, parsed.serverNonce);
-          const { authToken: _strippedAuthToken, ...cleanRequest } = (request && typeof request === 'object' ? request : {});
           phase = 'await_rpc';
           socket.write(`${JSON.stringify({ ...cleanRequest, __ipc_client_proof: clientProof })}\n`);
           continue;

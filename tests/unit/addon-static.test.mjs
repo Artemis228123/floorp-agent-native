@@ -125,7 +125,7 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(bgSource, /case 'page\.peekSnapshot':[\s\S]*?unavailable: true/, 'background.js page.peekSnapshot must stay passive on cold cache');
   assert.match(bgSource, /function createTabReadyWaiter/, 'background.js must correlate per-tab HTTP load readiness');
   assert.match(bgSource, /activeNavWaiters/, 'background.js must supersede overlapping navigation waiters cleanly');
-  assert.match(bgSource, /expectNavigation:\s*true/, 'background.js tabs.navigate must require a fresh navigation transition before resolving load');
+  assert.match(bgSource, /let phase = 'awaiting_start';/, 'background.js must require a fresh navigation commit for every tracked HTTP load');
   assert.match(bgSource, /webNavigation\?\.onBeforeNavigate/, 'background.js must gate commits on onBeforeNavigate for the requested navigation');
   assert.match(bgSource, /webNavigation\?\.onCompleted/, 'background.js waitForTabReady must use top-level webNavigation.onCompleted');
   assert.match(bgSource, /NS_BINDING_ABORTED/, 'background.js waitForTabReady must handle NS_BINDING_ABORTED transitions accurately');
