@@ -328,11 +328,8 @@ export async function startIpcDaemon(runtime, options = {}) {
                   handshakeState = null;
                 }
               }
-              if (!authorized && safeTokenEquals(authToken, msg?.authToken)) {
-                authorized = true;
-              }
               if (!authorized) {
-                await writeReplyWithBackpressure(createErrorResponse(msg?.id ?? null, ERROR_CODES.AUTH_REQUIRED, 'Missing or invalid IPC authToken'));
+                await writeReplyWithBackpressure(createErrorResponse(msg?.id ?? null, ERROR_CODES.AUTH_REQUIRED, 'Missing or invalid IPC mutual HMAC authentication'));
                 continue;
               }
             }
@@ -557,8 +554,9 @@ export async function sendIpcRequest(endpoint, request, options = {}) {
             return;
           }
           const clientProof = hmacProof(authToken, 'client', clientNonce, parsed.serverNonce);
+          const { authToken: _strippedAuthToken, ...cleanRequest } = (request && typeof request === 'object' ? request : {});
           phase = 'await_rpc';
-          socket.write(`${JSON.stringify({ ...request, __ipc_client_proof: clientProof })}\n`);
+          socket.write(`${JSON.stringify({ ...cleanRequest, __ipc_client_proof: clientProof })}\n`);
           continue;
         }
         finish(null, parsed);

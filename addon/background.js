@@ -1195,17 +1195,27 @@ function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 
     //  - expectNavigation=true: 'awaiting_start' -> 'started' (onBeforeNavigate for target) -> 'committed' (onCommitted) -> done
     //    (prevents a previous in-flight document's DOMContentLoaded/onCompleted from satisfying the new navigation!)
     //  - expectNavigation=false (fresh tabs.create): starts at 'committed' because create() already initiated loading.
-    let phase = expectNavigation ? 'awaiting_start' : 'committed';
+    let phase = expectNavigation ? 'awaiting_start' : 'started';
     let trackedUrl = '';
+    let acceptedDocumentId = null;
     let canonicalTarget = '';
     try { canonicalTarget = new URL(String(targetUrl)).href; } catch {}
     const hasBeforeNav = Boolean(browser.webNavigation?.onBeforeNavigate);
     let timer = null;
+    let abortTimer = null;
+
+    const clearAbortTimer = () => {
+      if (abortTimer !== null) {
+        clearTimeout(abortTimer);
+        abortTimer = null;
+      }
+    };
 
     const finish = (outcome) => {
       if (settled) return;
       settled = true;
       if (timer !== null) clearTimeout(timer);
+      clearAbortTimer();
       if (activeNavWaiters.get(tabId)?.seq === seq) {
         activeNavWaiters.delete(tabId);
       }
@@ -1232,13 +1242,33 @@ function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 
     cancelFn = (reason = 'cancelled') => finish({ loaded: false, status: reason });
     activeNavWaiters.set(tabId, { seq, cancel: cancelFn });
 
+    const matchesAcceptedDoc = (details) => {
+      if (acceptedDocumentId && details.documentId && details.documentId !== acceptedDocumentId) {
+        return false;
+      }
+      if (trackedUrl && details.url && details.url !== trackedUrl) {
+        return false;
+      }
+      return true;
+    };
+
     const onBeforeNav = (details) => {
       if (details.tabId !== tabId || details.frameId !== 0) return;
       if (!details.url || details.url === 'about:blank') return;
+      // If another top-level navigation begins AFTER our document already committed, supersede this waiter!
+      if (phase === 'committed') {
+        finish({ loaded: false, status: 'superseded', url: details.url });
+        return;
+      }
       let detailCanonical = details.url;
       try { detailCanonical = new URL(details.url).href; } catch {}
       if (phase === 'awaiting_start' && (!canonicalTarget || detailCanonical === canonicalTarget)) {
+        clearAbortTimer();
         phase = 'started';
+        trackedUrl = details.url;
+      } else if (phase === 'started' && (!canonicalTarget || detailCanonical === canonicalTarget)) {
+        // Gecko Fission process swap re-emits onBeforeNavigate in the destination process after pre-commit NS_BINDING_ABORTED
+        clearAbortTimer();
         trackedUrl = details.url;
       }
     };
@@ -1248,16 +1278,23 @@ function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 
       if (!details.url || details.url === 'about:blank') return;
       // Require onBeforeNavigate for our requested navigation before accepting onCommitted (blocks stale prior-doc commits!)
       if (phase === 'awaiting_start' && hasBeforeNav) return;
+      // Bind waiter strictly to its ONE accepted commit: a second top-level commit supersedes the waiter!
+      if (phase === 'committed') {
+        finish({ loaded: false, status: 'superseded', url: details.url });
+        return;
+      }
+      clearAbortTimer();
       phase = 'committed';
       trackedUrl = details.url;
+      acceptedDocumentId = details.documentId ?? null;
     };
 
     const onDcl = (details) => {
       if (details.tabId !== tabId || details.frameId !== 0) return;
       if (!details.url || details.url === 'about:blank') return;
-      // Ignore DOMContentLoaded from a previous in-flight document or mismatched URL!
-      if (phase !== 'committed') return;
-      if (trackedUrl && details.url !== trackedUrl) return;
+      // Ignore DOMContentLoaded from a previous in-flight document or mismatched documentId/URL!
+      if (phase !== 'committed' && expectNavigation) return;
+      if (!matchesAcceptedDoc(details)) return;
       if (waitUntil === 'domcontentloaded') {
         finish({ loaded: true, status: 'domcontentloaded', url: details.url });
       }
@@ -1266,8 +1303,8 @@ function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 
     const onNavCompleted = (details) => {
       if (details.tabId !== tabId || details.frameId !== 0) return;
       if (!details.url || details.url === 'about:blank') return;
-      if (phase !== 'committed') return;
-      if (trackedUrl && details.url !== trackedUrl) return;
+      if (phase !== 'committed' && expectNavigation) return;
+      if (!matchesAcceptedDoc(details)) return;
       if (waitUntil === 'load') {
         finish({ loaded: true, status: 'complete', url: details.url });
       }
@@ -1291,10 +1328,20 @@ function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 
       if (!details.url || details.url === 'about:blank') return;
       // Ignore ALL prior-document errors (abort or non-abort) arriving BEFORE our requested navigation even started!
       if (phase === 'awaiting_start') return;
-      // Ignore errors belonging to a different URL once we are tracking a specific navigation URL
-      if (trackedUrl && details.url !== trackedUrl) return;
+      // Ignore errors belonging to a different documentId or URL once we are tracking a specific navigation
+      if (!matchesAcceptedDoc(details)) return;
       const errStr = String(details.error ?? '');
       const isAbort = /2152398850|NS_BINDING_ABORTED|ABORT/i.test(errStr);
+      // Pre-commit NS_BINDING_ABORTED occurs transiently during Gecko Fission DocumentChannel process switches;
+      // debounce briefly so a genuine process swap continues to onCommitted while a real abort still fails fast!
+      if (isAbort && phase === 'started') {
+        clearAbortTimer();
+        abortTimer = setTimeout(() => {
+          abortTimer = null;
+          finish({ loaded: false, status: 'aborted', error: errStr });
+        }, Math.min(250, maxWait));
+        return;
+      }
       finish({ loaded: false, status: isAbort ? 'aborted' : 'error', error: errStr });
     };
 

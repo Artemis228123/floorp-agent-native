@@ -25,9 +25,10 @@ import {
   crc32,
   discoverGeckoBinaries,
   launchGeckoBrowser,
+  terminateProcessGroupPosix,
 } from '../../host/launcher.mjs';
 import { ALL_CAPABILITIES, createCapabilityPolicy } from '../../protocol/capabilities.mjs';
-import { METHODS } from '../../protocol/schema.mjs';
+import { ERROR_CODES, METHODS } from '../../protocol/schema.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -469,6 +470,17 @@ test('addon/background.js createTabReadyWaiter handles stale prior-doc DOMConten
   assert.equal(rC.status, 'update_failed');
   assert.equal(mockBrowser.webNavigation.onBeforeNavigate.size(), 0);
   assert.equal(mockBrowser.webNavigation.onCompleted.size(), 0);
+
+  // 4. Second top-level document committing before the first finishes MUST supersede (NEVER report success for doc B!)
+  const wDocA = sandbox.__createTabReadyWaiter(11, 'https://site.example/doc-a', 'load', 3000, { expectNavigation: true });
+  mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 11, frameId: 0, url: 'https://site.example/doc-a' });
+  mockBrowser.webNavigation.onCommitted.emit({ tabId: 11, frameId: 0, url: 'https://site.example/doc-a', documentId: 'doc-A' });
+  // Second document commits and completes on the same tab before doc-A ever completes:
+  mockBrowser.webNavigation.onCommitted.emit({ tabId: 11, frameId: 0, url: 'https://site.example/doc-b', documentId: 'doc-B' });
+  mockBrowser.webNavigation.onCompleted.emit({ tabId: 11, frameId: 0, url: 'https://site.example/doc-b', documentId: 'doc-B' });
+  const rDocA = await wDocA.promise;
+  assert.equal(rDocA.loaded, false, 'waiter bound to doc-A must NOT report loaded:true when doc-B commits and completes');
+  assert.equal(rDocA.status, 'superseded');
 });
 
 test('addon/experiment/api.js enforces bounded direct-host write queue backpressure and disconnects stalled hosts cleanly', async () => {
@@ -625,13 +637,13 @@ test('addon/experiment/api.js enforces bounded direct-host write queue backpress
   }
 });
 
-test('sendIpcRequest performs mutual HMAC-SHA256 server authentication BEFORE sending credentials or RPC payload', async () => {
+test('sendIpcRequest enforces mandatory mutual HMAC-SHA256 (rejects raw-token bypass, zero raw token on wire) and terminateProcessGroupPosix preserves profile on SIGKILL survival', async () => {
   const session = `mutual-auth-${process.pid}-${Date.now()}`;
   const endpoint = defaultIpcEndpoint(session);
   const rogueReceived = [];
   const secretToken = 'MUTUAL-AUTH-SUPER-SECRET-42';
 
-  // Rogue server impersonates endpoint after startup, replies with an invalid serverProof!
+  // 1. Rogue server impersonates endpoint, replies with an invalid serverProof -> rejected with zero credential/RPC sent!
   const rogue = net.createServer((sock) => {
     sock.on('data', (chunk) => {
       rogueReceived.push(chunk.toString('utf8'));
@@ -653,5 +665,121 @@ test('sendIpcRequest performs mutual HMAC-SHA256 server authentication BEFORE se
     if (process.platform !== 'win32') {
       try { rmSync(endpoint, { force: true }); } catch {}
     }
+  }
+
+  // 2. Real token-protected daemon MUST reject raw-token-only requests without handshake AND keep raw token off the wire!
+  let dispatchCount = 0;
+  const mockRuntime = {
+    async handleJsonRpc(msg) {
+      dispatchCount++;
+      return { jsonrpc: '2.0', id: msg.id, result: { ok: true, count: dispatchCount } };
+    },
+  };
+  const realEp = defaultIpcEndpoint(`real-hmac-${process.pid}-${Date.now()}`);
+  const proxyEp = defaultIpcEndpoint(`proxy-hmac-${process.pid}-${Date.now()}`);
+  const daemon = await startIpcDaemon(mockRuntime, { endpoint: realEp, authToken: secretToken });
+
+  // Transparent wire-tap proxy recording EVERY byte exchanged between client and real daemon
+  const tappedWire = [];
+  const proxy = net.createServer((clientSock) => {
+    const serverSock = net.createConnection(realEp);
+    clientSock.on('data', (d) => { tappedWire.push(d.toString('utf8')); serverSock.write(d); });
+    serverSock.on('data', (d) => { tappedWire.push(d.toString('utf8')); clientSock.write(d); });
+    clientSock.once('close', () => serverSock.destroy());
+    serverSock.once('close', () => clientSock.destroy());
+  });
+  await new Promise(r => proxy.listen(proxyEp, r));
+
+  try {
+    // 2a. Raw-token-only request without HMAC handshake MUST fail with AUTH_REQUIRED and NEVER reach dispatcher!
+    const rawOnlyReply = await new Promise((resolve, reject) => {
+      const s = net.createConnection(realEp);
+      let buf = '';
+      s.once('connect', () => {
+        s.write(`${JSON.stringify({ jsonrpc: '2.0', id: 77, method: METHODS.HEALTH, params: {}, authToken: secretToken })}\n`);
+      });
+      s.on('data', (c) => {
+        buf += c.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl >= 0) { s.destroy(); resolve(JSON.parse(buf.slice(0, nl))); }
+      });
+      s.once('error', reject);
+    });
+    assert.equal(rawOnlyReply.error?.code, ERROR_CODES.AUTH_REQUIRED, 'raw-token-only RPC without HMAC handshake must be rejected');
+    assert.equal(dispatchCount, 0, 'raw-token-only RPC must NEVER reach dispatcher');
+
+    // 2b. Legitimate mutual-HMAC sendIpcRequest (even if caller accidentally embeds authToken on request) sends ZERO raw token on the wire!
+    const okReply = await sendIpcRequest(
+      proxyEp,
+      { jsonrpc: '2.0', id: 88, method: METHODS.HEALTH, params: {}, authToken: secretToken },
+      { authToken: secretToken, timeoutMs: 3000 },
+    );
+    assert.equal(okReply.result?.ok, true);
+    assert.equal(dispatchCount, 1);
+    assert.equal(tappedWire.join('').includes(secretToken), false, 'successful authenticated exchange must transmit ZERO raw authToken bytes on the wire');
+  } finally {
+    await new Promise(r => proxy.close(() => r()));
+    await daemon.close();
+    if (process.platform !== 'win32') {
+      try { rmSync(proxyEp, { force: true }); } catch {}
+    }
+  }
+
+  // 3. Deterministic POSIX teardown test: group remaining alive after SIGKILL throws and preserves profile dir!
+  const preservedProfile = mkdtempSync(path.join(tmpdir(), 'posix-preserve-'));
+  try {
+    const signals = [];
+    await assert.rejects(
+      terminateProcessGroupPosix(99999, {
+        profileDir: preservedProfile,
+        termGraceMs: 40,
+        killGraceMs: 40,
+        pollIntervalMs: 10,
+        killFn(pid, sig) {
+          if (sig !== 0) signals.push({ pid, sig });
+          // Simulate group surviving SIGTERM and SIGKILL
+          return undefined;
+        },
+      }),
+      /remained alive after SIGKILL.*preserving profile directory/i,
+    );
+    assert.deepEqual(signals, [{ pid: -99999, sig: 'SIGTERM' }, { pid: -99999, sig: 'SIGKILL' }]);
+    assert.equal(existsSync(preservedProfile), true, 'profile directory must remain preserved when process group survives SIGKILL');
+
+    // Unexpected probe error (e.g. EIO) must surface instead of being treated as ESRCH!
+    await assert.rejects(
+      terminateProcessGroupPosix(88888, {
+        termGraceMs: 40,
+        killGraceMs: 40,
+        pollIntervalMs: 10,
+        killFn(_pid, sig) {
+          if (sig === 0) {
+            const err = new Error('I/O failure');
+            err.code = 'EIO';
+            throw err;
+          }
+        },
+      }),
+      /Unexpected error probing POSIX process group/i,
+    );
+
+    // Normal escalation SIGTERM -> alive -> SIGKILL -> ESRCH succeeds cleanly
+    let killed = false;
+    const escRes = await terminateProcessGroupPosix(77777, {
+      termGraceMs: 30,
+      killGraceMs: 50,
+      pollIntervalMs: 10,
+      killFn(_pid, sig) {
+        if (sig === 'SIGKILL') killed = true;
+        if (sig === 0 && killed) {
+          const err = new Error('No such process');
+          err.code = 'ESRCH';
+          throw err;
+        }
+      },
+    });
+    assert.deepEqual(escRes, { terminated: true, escalated: true });
+  } finally {
+    rmSync(preservedProfile, { recursive: true, force: true });
   }
 });

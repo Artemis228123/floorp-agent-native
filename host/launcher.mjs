@@ -376,6 +376,64 @@ function validateAllowedAddonDirsOption(dirs) {
   return out;
 }
 
+export async function terminateProcessGroupPosix(pgid, options = {}) {
+  const killFn = options.killFn ?? ((pid, sig) => process.kill(pid, sig));
+  const termGraceMs = Number(options.termGraceMs ?? 3000);
+  const killGraceMs = Number(options.killGraceMs ?? 2000);
+  const pollIntervalMs = Number(options.pollIntervalMs ?? 50);
+
+  const probeGroup = () => {
+    try {
+      killFn(-pgid, 0);
+      return 'alive';
+    } catch (err) {
+      if (err?.code === 'ESRCH') return 'dead';
+      if (err?.code === 'EPERM') return 'alive';
+      throw new Error(`Unexpected error probing POSIX process group -${pgid}: ${err?.message ?? String(err)}`);
+    }
+  };
+
+  const waitUntilDead = async (maxMs) => {
+    const until = Date.now() + maxMs;
+    while (true) {
+      if (probeGroup() === 'dead') return true;
+      if (Date.now() >= until) return false;
+      await new Promise(r => setTimeout(r, pollIntervalMs));
+    }
+  };
+
+  try {
+    killFn(-pgid, 'SIGTERM');
+  } catch (err) {
+    if (err?.code !== 'ESRCH') {
+      throw new Error(`Failed sending SIGTERM to POSIX process group -${pgid}: ${err?.message ?? String(err)}`);
+    }
+    return { terminated: true, escalated: false };
+  }
+
+  if (await waitUntilDead(termGraceMs)) {
+    return { terminated: true, escalated: false };
+  }
+
+  try {
+    killFn(-pgid, 'SIGKILL');
+  } catch (err) {
+    if (err?.code === 'ESRCH') {
+      return { terminated: true, escalated: true };
+    }
+    throw new Error(`Failed sending SIGKILL to POSIX process group -${pgid}: ${err?.message ?? String(err)}`);
+  }
+
+  if (await waitUntilDead(killGraceMs)) {
+    return { terminated: true, escalated: true };
+  }
+
+  const profileHint = options.profileDir ? ` ("${options.profileDir}")` : '';
+  throw new Error(
+    `POSIX process group -${pgid} remained alive after SIGKILL (${killGraceMs}ms wait expired); preserving profile directory${profileHint} for safety`,
+  );
+}
+
 export async function launchGeckoBrowser(options = {}) {
   const repoRoot = path.resolve(options.repoRoot ?? DEFAULT_REPO_ROOT);
   const addonDir = path.join(repoRoot, 'addon');
@@ -456,35 +514,8 @@ export async function launchGeckoBrowser(options = {}) {
           }
           await Promise.race([exitWaitPromise, new Promise(r => setTimeout(r, 2500))]);
         } else {
-          // Track ENTIRE owned POSIX process group (-pid), not just the leader, so surviving descendants get SIGKILLed!
-          const isGroupAlive = (pgid) => {
-            try {
-              process.kill(-pgid, 0);
-              return true;
-            } catch (err) {
-              // EPERM means group exists; ESRCH means every process in the group has terminated
-              return err?.code === 'EPERM';
-            }
-          };
-          const waitForGroupExit = async (pgid, maxMs) => {
-            const until = Date.now() + maxMs;
-            while (Date.now() < until) {
-              if (!isGroupAlive(pgid)) return true;
-              await new Promise(r => setTimeout(r, 50));
-            }
-            return !isGroupAlive(pgid);
-          };
-
-          try { process.kill(-proc.pid, 'SIGTERM'); } catch {
-            try { if (!procExited) proc.kill('SIGTERM'); } catch {}
-          }
-          const groupDeadAfterTerm = await waitForGroupExit(proc.pid, 3000);
-          if (!groupDeadAfterTerm) {
-            try { process.kill(-proc.pid, 'SIGKILL'); } catch {
-              try { proc.kill('SIGKILL'); } catch {}
-            }
-            await waitForGroupExit(proc.pid, 2000);
-          }
+          // Gate profile directory deletion strictly on confirmed ESRCH process-group termination!
+          await terminateProcessGroupPosix(proc.pid, { profileDir });
           await Promise.race([exitWaitPromise, new Promise(r => setTimeout(r, 500))]);
         }
       }
