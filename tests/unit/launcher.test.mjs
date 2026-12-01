@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { parseArgs, resolveAuthToken } from '../../bin/cli.mjs';
 import { FloorpNativeRuntime } from '../../host/browser-simulator.mjs';
-import { defaultIpcEndpoint, startIpcDaemon } from '../../host/ipc-server.mjs';
+import { defaultIpcEndpoint, sendIpcRequest, startIpcDaemon, validateAuthToken } from '../../host/ipc-server.mjs';
 import {
   assertNotPrimaryProfileDir,
   buildXpiBuffer,
@@ -111,11 +111,12 @@ test('buildXpiBuffer produces independently verified ZIP payloads/CRCs and rejec
     const dirParsed = parseAndVerifyZip(buildXpiBuffer(dir));
     assert.equal(dirParsed.get('manifest.json').toString('utf8'), '{"manifest_version":2,"name":"Test"}');
 
-    // Reject unsafe archive entry names
+    // Reject unsafe archive entry names including ill-formed Unicode unpaired surrogates
     assert.throws(() => buildXpiBuffer([{ rel: '../escape.js', data: 'x' }]), /traversal/i);
     assert.throws(() => buildXpiBuffer([{ rel: '/abs/path.js', data: 'x' }]), /relative file path/i);
     assert.throws(() => buildXpiBuffer([{ rel: 'a\\b.js', data: 'x' }]), /backslashes forbidden/i);
     assert.throws(() => buildXpiBuffer([{ rel: 'dup.js', data: '1' }, { rel: 'dup.js', data: '2' }]), /Duplicate ZIP entry/i);
+    assert.throws(() => buildXpiBuffer([{ rel: 'bad-\uD800.js', data: 'x' }]), /ill-formed Unicode/i);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -144,6 +145,11 @@ test('parseArgs handles --flag=false without privilege escalation and resolveAut
     assert.equal(resolveAuthToken({ 'token-file': tf }, {}), 'file-secret-token');
     assert.equal(resolveAuthToken({}, { FLOORP_AGENT_TOKEN: 'env-secret-token' }), 'env-secret-token');
     assert.equal(resolveAuthToken({}, {}), undefined);
+    // Reject whitespace-only and untrimmed credentials consistently across validator & CLI
+    assert.throws(() => validateAuthToken('   '), /non-empty token/i);
+    assert.throws(() => validateAuthToken(' padded '), /non-empty token/i);
+    assert.throws(() => resolveAuthToken({}, { FLOORP_AGENT_TOKEN: '   ' }), /non-empty token/i);
+    assert.throws(() => resolveAuthToken({ token: ' padded ' }, {}), /non-empty token/i);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -299,6 +305,28 @@ test('launchGeckoBrowser refuses occupied session endpoint BEFORE transmitting a
     const prefVal = JSON.parse(match[1]);
     const decodedRoots = JSON.parse(prefVal);
     assert.deepEqual(decodedRoots, [path.resolve(semiDir)], 'directory containing semicolons must remain exactly one JSON array root');
+
+    // Reusing the SAME profile with empty allowedAddonDirs: [] MUST explicitly write "[]" to revoke prior roots!
+    await assert.rejects(
+      launchGeckoBrowser({
+        binaryPath: fakeBin,
+        profileDir: profSemi,
+        session: `semi-revoked-${process.pid}-${Date.now()}`,
+        allowedAddonDirs: [],
+        startupTimeoutMs: 1500,
+        keepProfile: true,
+      }),
+    );
+    const userJsRevoked = readFileSync(path.join(profSemi, 'user.js'), 'utf8');
+    const matchRevoked = /user_pref\("extensions\.agentNative\.allowedAddonDirs",\s*("(?:[^"\\]|\\.)*")\);/.exec(userJsRevoked);
+    assert.ok(matchRevoked, 'empty allowedAddonDirs must still write pref into user.js');
+    assert.deepEqual(JSON.parse(JSON.parse(matchRevoked[1])), [], 'empty allowedAddonDirs must explicitly write [] to revoke prior roots');
+
+    // Whitespace-only authToken passed to launchGeckoBrowser must throw immediately
+    await assert.rejects(
+      launchGeckoBrowser({ binaryPath: fakeBin, authToken: '   ', session: `ws-tok-${process.pid}` }),
+      /non-empty token/i,
+    );
   } finally {
     await new Promise((r) => rogue.close(() => r()));
     if (process.platform !== 'win32') {
@@ -397,14 +425,15 @@ test('addon/background.js createTabReadyWaiter handles stale prior-doc DOMConten
   vm.createContext(sandbox);
   vm.runInContext(`${bgCode}\nthis.__createTabReadyWaiter = createTabReadyWaiter;`, sandbox);
 
-  // 1. Stale prior-doc DOMContentLoaded & NS_BINDING_ABORTED before onBeforeNavigate MUST NOT resolve new nav!
+  // 1. Stale prior-doc DOMContentLoaded, prior abort, AND prior non-abort error before onBeforeNavigate MUST NOT settle new nav!
   const w1 = sandbox.__createTabReadyWaiter(7, 'https://new.example/target', 'domcontentloaded', 3000, { expectNavigation: true });
   let w1Done = false;
   w1.promise.then(() => { w1Done = true; });
   mockBrowser.webNavigation.onErrorOccurred.emit({ tabId: 7, frameId: 0, url: 'https://old.example/prev', error: 'Error code 2152398850' });
+  mockBrowser.webNavigation.onErrorOccurred.emit({ tabId: 7, frameId: 0, url: 'https://old.example/prev', error: 'NS_ERROR_UNKNOWN_HOST' });
   mockBrowser.webNavigation.onDOMContentLoaded.emit({ tabId: 7, frameId: 0, url: 'https://old.example/prev' });
   await new Promise(r => setTimeout(r, 20));
-  assert.equal(w1Done, false, 'stale prior-doc DOMContentLoaded & prior abort must be ignored');
+  assert.equal(w1Done, false, 'stale prior-doc DOMContentLoaded & prior errors must be ignored');
 
   // Now the requested navigation starts, redirects, commits, and reaches DOMContentLoaded!
   mockBrowser.webNavigation.onBeforeNavigate.emit({ tabId: 7, frameId: 0, url: 'https://new.example/target' });
@@ -415,7 +444,12 @@ test('addon/background.js createTabReadyWaiter handles stale prior-doc DOMConten
   assert.equal(r1.status, 'domcontentloaded');
   assert.equal(r1.url, 'https://new.example/redirected');
 
-  // 2. Overlapping second navigation supersedes the first immediately
+  // 2. Overlapping second navigation supersedes the first immediately (including when 2nd uses waitUntil:'commit' fast path!)
+  const wCommitBase = sandbox.__createTabReadyWaiter(10, 'https://site.example/slow', 'load', 3000, { expectNavigation: true });
+  const wCommitFast = sandbox.__createTabReadyWaiter(10, 'https://site.example/fast', 'commit', 3000, { expectNavigation: true });
+  assert.equal((await wCommitBase.promise).status, 'superseded');
+  assert.equal((await wCommitFast.promise).status, 'commit');
+
   const wA = sandbox.__createTabReadyWaiter(8, 'https://site.example/a', 'load', 3000, { expectNavigation: true });
   const wB = sandbox.__createTabReadyWaiter(8, 'https://site.example/b', 'load', 3000, { expectNavigation: true });
   const rA = await wA.promise;
@@ -447,8 +481,11 @@ test('addon/experiment/api.js enforces bounded direct-host write queue backpress
   try {
     const apiCode = readFileSync(path.join(ROOT, 'addon', 'experiment', 'api.js'), 'utf8');
     let killCount = 0;
-    const stalledWrites = [];
+    const spawnCalls = [];
+    const procStalledWrites = [];
     const directCfgStr = JSON.stringify({ nodePath: fakeNode, cliPath: fakeCli, session: 'bp-test', allowPrivileged: false });
+    const trailingSpaceRoot = '/tmp/addon-root-trailing-space ';
+    const allowedDirsPrefStr = JSON.stringify([trailingSpaceRoot]);
 
     class MockExtensionError extends Error {}
     class MockFile {
@@ -483,13 +520,15 @@ test('addon/experiment/api.js enforces bounded direct-host write queue backpress
           if (uri.includes('Subprocess')) {
             return {
               Subprocess: {
-                async call() {
+                async call(opts) {
+                  spawnCalls.push(opts);
+                  const writes = [];
+                  procStalledWrites.push(writes);
                   return {
-                    pid: 4242,
+                    pid: 4240 + spawnCalls.length,
                     stdin: {
                       write() {
-                        // Never resolves — simulates a hung/stalled native host that stopped reading stdin!
-                        return new Promise((resolve, reject) => stalledWrites.push({ resolve, reject }));
+                        return new Promise((resolve, reject) => writes.push({ resolve, reject }));
                       },
                       close: async () => {},
                     },
@@ -510,15 +549,22 @@ test('addon/experiment/api.js enforces bounded direct-host write queue backpress
         },
       },
       Services: {
-        appinfo: { OS: process.platform === 'win32' ? 'WINNT' : 'Linux', name: 'Floorp', version: '12.15.0', platformVersion: '152.0' },
+        appinfo: { OS: process.platform === 'win32' ? 'WINNT' : 'Linux', name: 'Floorp', version: '12.21.3', platformVersion: '161.0' },
         env: { exists: () => false, get: () => '' },
         prefs: {
           PREF_STRING: 32,
           PREF_BOOL: 128,
           PREF_INT: 64,
           PREF_INVALID: 0,
-          getPrefType(name) { return name === 'extensions.agentNative.directHostConfig' ? 32 : 0; },
-          getStringPref(name) { return name === 'extensions.agentNative.directHostConfig' ? directCfgStr : ''; },
+          getPrefType(name) {
+            if (name === 'extensions.agentNative.directHostConfig' || name === 'extensions.agentNative.allowedAddonDirs') return 32;
+            return 0;
+          },
+          getStringPref(name) {
+            if (name === 'extensions.agentNative.directHostConfig') return directCfgStr;
+            if (name === 'extensions.agentNative.allowedAddonDirs') return allowedDirsPrefStr;
+            return '';
+          },
         },
       },
       Cc: {},
@@ -529,13 +575,17 @@ test('addon/experiment/api.js enforces bounded direct-host write queue backpress
       console: { log() {}, error() {} },
     };
     vm.createContext(sandbox);
-    vm.runInContext(apiCode, sandbox);
+    vm.runInContext(`${apiCode}\nthis.__getAllowedAddonRoots = getAllowedAddonRoots;`, sandbox);
+
+    // 1. JSON allowedAddonDirs preserves trailing spaces verbatim (no silent .trim()!)
+    assert.deepEqual([...sandbox.__getAllowedAddonRoots()], [trailingSpaceRoot]);
 
     const inst = new sandbox.agentNative();
     const { agentNative } = inst.getAPI({ extension: { id: 'agent-native@floorp.local', tabManager: {} } });
     await agentNative.connectDirectHost();
+    assert.equal(spawnCalls[0].environment, undefined, 'initial host inherits FLOORP_AGENT_READY_FILE');
 
-    // Queue 5 x 900 KiB frames (> 4 MiB MAX_DIRECT_QUEUE_BYTES) against the stalled stdin pipe
+    // 2. Queue 5 x 900 KiB frames (> 4 MiB MAX_DIRECT_QUEUE_BYTES) against the stalled stdin pipe
     const bigPayload = { blob: 'A'.repeat(900 * 1024) };
     const pendingPromises = [];
     for (let i = 0; i < 4; i++) {
@@ -546,13 +596,62 @@ test('addon/experiment/api.js enforces bounded direct-host write queue backpress
       /write queue exceeded ceiling/i,
     );
     assert.equal(killCount, 1, 'stalled direct host must be terminated upon hitting write queue ceiling');
-    // ALL pending senders (including the stalled in-flight write #0!) must settle cleanly on disconnect!
     const settled = await Promise.all(pendingPromises);
     assert.equal(settled.length, 4);
     for (const item of settled) {
       assert.ok(item instanceof Error, 'pending queued and in-flight writes must reject cleanly when stalled host is disconnected');
     }
+
+    // 3. Replacement host strips FLOORP_AGENT_READY_FILE AND stale writes from old proc1 cannot corrupt proc2!
+    await agentNative.connectDirectHost();
+    assert.equal(spawnCalls[1].environment?.FLOORP_AGENT_READY_FILE, '', 'replacement host must strip FLOORP_AGENT_READY_FILE');
+    const p2Write1 = agentNative.postDirectHostMessage({ ok: 1 });
+    const p2Write2 = agentNative.postDirectHostMessage({ ok: 2 });
+    // Now fire delayed completion + rejection from OLD disconnected proc1!
+    for (const w of procStalledWrites[0]) w.resolve();
+    await new Promise(r => setTimeout(r, 15));
+    // proc2 must still have ONLY its first write (header+payload = 2 writes) in flight, NOT concurrently drained!
+    assert.equal(procStalledWrites[1].length, 2, 'stale completion from old proc must NEVER trigger concurrent drain on replacement proc');
+    // Resolve proc2's first write -> triggers proc2's second write cleanly!
+    procStalledWrites[1][0].resolve();
+    procStalledWrites[1][1].resolve();
+    assert.equal((await p2Write1).queued, false);
+    assert.equal(procStalledWrites[1].length, 4);
+    procStalledWrites[1][2].resolve();
+    procStalledWrites[1][3].resolve();
+    assert.equal((await p2Write2).queued, false);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sendIpcRequest performs mutual HMAC-SHA256 server authentication BEFORE sending credentials or RPC payload', async () => {
+  const session = `mutual-auth-${process.pid}-${Date.now()}`;
+  const endpoint = defaultIpcEndpoint(session);
+  const rogueReceived = [];
+  const secretToken = 'MUTUAL-AUTH-SUPER-SECRET-42';
+
+  // Rogue server impersonates endpoint after startup, replies with an invalid serverProof!
+  const rogue = net.createServer((sock) => {
+    sock.on('data', (chunk) => {
+      rogueReceived.push(chunk.toString('utf8'));
+      sock.write(`${JSON.stringify({ __ipc_handshake_reply: true, authRequired: true, serverNonce: '0123456789abcdef0123456789abcdef', serverProof: '0'.repeat(64) })}\n`);
+    });
+  });
+  await new Promise(r => rogue.listen(endpoint, r));
+  try {
+    await assert.rejects(
+      sendIpcRequest(endpoint, { jsonrpc: '2.0', id: 1, method: METHODS.HEALTH, params: { secretArg: 'DO_NOT_SEND' } }, { authToken: secretToken, timeoutMs: 2000 }),
+      /failed mutual authentication/i,
+    );
+    const wire = rogueReceived.join('');
+    assert.equal(wire.includes(secretToken), false, 'raw authToken must NEVER be transmitted to an unauthenticated peer');
+    assert.equal(wire.includes('DO_NOT_SEND'), false, 'RPC payload must NEVER be sent before server proves possession of authToken');
+    assert.equal(wire.includes('__ipc_client_proof'), false, 'client proof must NEVER be sent before server proof verifies');
+  } finally {
+    await new Promise(r => rogue.close(() => r()));
+    if (process.platform !== 'win32') {
+      try { rmSync(endpoint, { force: true }); } catch {}
+    }
   }
 });

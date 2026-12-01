@@ -37,7 +37,7 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { METHODS } from '../protocol/schema.mjs';
-import { defaultIpcEndpoint, probeEndpointOccupied, sendIpcRequest } from './ipc-server.mjs';
+import { defaultIpcEndpoint, probeEndpointOccupied, sendIpcRequest, validateAuthToken } from './ipc-server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..');
@@ -64,6 +64,9 @@ function validateAndNormalizeZipEntryName(rawName, fromFilesystem = false) {
   const str = String(rawName ?? '');
   if (!str || str.includes('\0')) {
     throw new Error(`Invalid ZIP entry name: "${str}"`);
+  }
+  if (typeof str.isWellFormed === 'function' && !str.isWellFormed()) {
+    throw new Error('ZIP entry name contains ill-formed Unicode (unpaired UTF-16 surrogate)');
   }
   if (!fromFilesystem && str.includes('\\')) {
     throw new Error(`ZIP entry name must use forward slashes (backslashes forbidden): "${str}"`);
@@ -110,12 +113,13 @@ export function buildXpiBuffer(sourceDirOrEntries) {
         data: Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8'),
       }));
 
-  const seenNames = new Set();
+  const seenUtf8Hex = new Set();
   for (const { rel } of entries) {
-    if (seenNames.has(rel)) {
+    const key = Buffer.from(rel, 'utf8').toString('hex');
+    if (seenUtf8Hex.has(key)) {
       throw new Error(`Duplicate ZIP entry name in XPI archive: "${rel}"`);
     }
-    seenNames.add(rel);
+    seenUtf8Hex.add(key);
   }
 
   const localParts = [];
@@ -411,9 +415,10 @@ export async function launchGeckoBrowser(options = {}) {
   const session = String(options.session ?? `live-${process.pid}-${randomBytes(4).toString('hex')}`)
     .replace(/[^a-zA-Z0-9._-]/g, '-')
     .slice(0, 64);
-  const authToken = options.authToken !== undefined
-    ? (options.authToken ? String(options.authToken) : undefined)
-    : randomBytes(24).toString('hex');
+  // Enforce exact same token validation as startIpcDaemon & bin/cli.mjs (reject whitespace-only / untrimmed credentials!)
+  const authToken = options.authToken === undefined
+    ? randomBytes(24).toString('hex')
+    : validateAuthToken(options.authToken, 'authToken');
   const endpoint = defaultIpcEndpoint(session);
   const headless = options.headless !== false;
   const allowPrivileged = options.allowPrivileged === true;
@@ -451,20 +456,36 @@ export async function launchGeckoBrowser(options = {}) {
           }
           await Promise.race([exitWaitPromise, new Promise(r => setTimeout(r, 2500))]);
         } else {
-          // Signal the ENTIRE owned POSIX process group (-pid), even if parent already exited, so descendants die too!
+          // Track ENTIRE owned POSIX process group (-pid), not just the leader, so surviving descendants get SIGKILLed!
+          const isGroupAlive = (pgid) => {
+            try {
+              process.kill(-pgid, 0);
+              return true;
+            } catch (err) {
+              // EPERM means group exists; ESRCH means every process in the group has terminated
+              return err?.code === 'EPERM';
+            }
+          };
+          const waitForGroupExit = async (pgid, maxMs) => {
+            const until = Date.now() + maxMs;
+            while (Date.now() < until) {
+              if (!isGroupAlive(pgid)) return true;
+              await new Promise(r => setTimeout(r, 50));
+            }
+            return !isGroupAlive(pgid);
+          };
+
           try { process.kill(-proc.pid, 'SIGTERM'); } catch {
             try { if (!procExited) proc.kill('SIGTERM'); } catch {}
           }
-          const exitedGracefully = await Promise.race([
-            exitWaitPromise.then(() => true),
-            new Promise(r => setTimeout(() => r(false), 3000)),
-          ]);
-          if (!exitedGracefully) {
+          const groupDeadAfterTerm = await waitForGroupExit(proc.pid, 3000);
+          if (!groupDeadAfterTerm) {
             try { process.kill(-proc.pid, 'SIGKILL'); } catch {
               try { proc.kill('SIGKILL'); } catch {}
             }
-            await Promise.race([exitWaitPromise, new Promise(r => setTimeout(r, 2000))]);
+            await waitForGroupExit(proc.pid, 2000);
           }
+          await Promise.race([exitWaitPromise, new Promise(r => setTimeout(r, 500))]);
         }
       }
       if (readyDir) {
@@ -521,9 +542,8 @@ export async function launchGeckoBrowser(options = {}) {
       'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);',
       'user_pref("dom.disable_open_during_load", false);',
       `user_pref("extensions.agentNative.directHostConfig", ${JSON.stringify(JSON.stringify(directConfig))});`,
-      ...(allowedAddonDirs.length > 0
-        ? [`user_pref("extensions.agentNative.allowedAddonDirs", ${JSON.stringify(JSON.stringify(allowedAddonDirs))});`]
-        : []),
+      // Always write effective JSON array (including "[]") so reused profiles revoke previously authorized roots!
+      `user_pref("extensions.agentNative.allowedAddonDirs", ${JSON.stringify(JSON.stringify(allowedAddonDirs))});`,
     ];
     writeFileNoFollowAtomic(profileDir, 'user.js', `${userJsLines.join('\n')}\n`, 0o600);
 

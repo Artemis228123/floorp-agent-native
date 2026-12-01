@@ -12,7 +12,7 @@
  *  - `sendIpcRequest` rejects promptly on premature close/end and enforces MAX_IPC_LINE_BYTES
  */
 
-import { timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -34,6 +34,23 @@ function safeTokenEquals(expected, actual) {
   const a = Buffer.from(expected, 'utf8');
   const b = Buffer.from(actual, 'utf8');
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function validateAuthToken(raw, label = 'authToken') {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new Error(`${label} must be a string`);
+  }
+  if (raw.length === 0 || !raw.trim() || raw !== raw.trim() || /[\r\n\0]/.test(raw)) {
+    throw new Error(`${label} must be a non-empty token without leading/trailing whitespace or control characters`);
+  }
+  return raw;
+}
+
+function hmacProof(secret, label, clientNonce, serverNonce) {
+  return createHmac('sha256', secret)
+    .update(`${label}:${clientNonce}:${serverNonce}`, 'utf8')
+    .digest('hex');
 }
 
 /**
@@ -225,7 +242,9 @@ export async function startIpcDaemon(runtime, options = {}) {
   const endpoint = options.endpoint ?? defaultIpcEndpoint(options.sessionId);
   const maxClients = clampFiniteInt(options.maxClients, 64, 1, 512, 'maxClients');
   const idleTimeoutMs = clampFiniteInt(options.idleTimeoutMs, 60_000, 1000, 600_000, 'idleTimeoutMs');
-  const authToken = typeof options.authToken === 'string' && options.authToken.length > 0 ? options.authToken : null;
+  const authToken = options.authToken !== undefined && options.authToken !== ''
+    ? validateAuthToken(options.authToken, 'authToken')
+    : null;
 
   const sockets = new Set();
   const server = net.createServer((socket) => {
@@ -243,6 +262,8 @@ export async function startIpcDaemon(runtime, options = {}) {
     let processing = false;
     let waitingDrain = false;
     let closed = false;
+    let handshakeState = null; // { clientNonce, serverNonce }
+    let socketAuthed = false;
 
     const maybeResume = () => {
       if (!closed && !socket.destroyed && !waitingDrain && queue.length < 16) {
@@ -279,9 +300,41 @@ export async function startIpcDaemon(runtime, options = {}) {
           const line = queue.shift();
           try {
             const msg = JSON.parse(line);
-            if (authToken && !safeTokenEquals(authToken, msg?.authToken)) {
-              await writeReplyWithBackpressure(createErrorResponse(msg?.id ?? null, ERROR_CODES.AUTH_REQUIRED, 'Missing or invalid IPC authToken'));
+            if (msg && msg.__ipc_handshake === true) {
+              const clientNonce = typeof msg.clientNonce === 'string' && /^[a-f0-9]{16,64}$/i.test(msg.clientNonce)
+                ? msg.clientNonce
+                : null;
+              if (!clientNonce) {
+                await writeReplyWithBackpressure({ __ipc_handshake_reply: false, error: 'Invalid clientNonce' });
+                continue;
+              }
+              if (!authToken) {
+                await writeReplyWithBackpressure({ __ipc_handshake_reply: true, authRequired: false });
+                continue;
+              }
+              const serverNonce = randomBytes(16).toString('hex');
+              handshakeState = { clientNonce, serverNonce };
+              const serverProof = hmacProof(authToken, 'server', clientNonce, serverNonce);
+              await writeReplyWithBackpressure({ __ipc_handshake_reply: true, authRequired: true, serverNonce, serverProof });
               continue;
+            }
+            if (authToken) {
+              let authorized = socketAuthed;
+              if (!authorized && handshakeState && typeof msg?.__ipc_client_proof === 'string') {
+                const expectedClient = hmacProof(authToken, 'client', handshakeState.clientNonce, handshakeState.serverNonce);
+                if (safeTokenEquals(expectedClient, msg.__ipc_client_proof)) {
+                  authorized = true;
+                  socketAuthed = true;
+                  handshakeState = null;
+                }
+              }
+              if (!authorized && safeTokenEquals(authToken, msg?.authToken)) {
+                authorized = true;
+              }
+              if (!authorized) {
+                await writeReplyWithBackpressure(createErrorResponse(msg?.id ?? null, ERROR_CODES.AUTH_REQUIRED, 'Missing or invalid IPC authToken'));
+                continue;
+              }
             }
             const reply = await runtime.handleJsonRpc(msg);
             await writeReplyWithBackpressure(reply);
@@ -435,14 +488,16 @@ export async function sendIpcRequest(endpoint, request, options = {}) {
   const timeoutMs = typeof options === 'number'
     ? options
     : clampFiniteInt(options.timeoutMs, 10_000, 100, 120_000, 'timeoutMs');
-  const authToken = typeof options === 'object' ? options.authToken : undefined;
-  const payload = authToken ? { ...request, authToken } : request;
+  const rawToken = typeof options === 'object' ? options.authToken : undefined;
+  const authToken = rawToken !== undefined && rawToken !== '' ? validateAuthToken(rawToken, 'authToken') : undefined;
 
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(endpoint);
     const decoder = new StringDecoder('utf8');
     let buf = '';
     let settled = false;
+    let phase = authToken ? 'await_handshake' : 'await_rpc';
+    const clientNonce = authToken ? randomBytes(16).toString('hex') : null;
 
     const timer = setTimeout(() => {
       finish(new Error(`IPC request timed out after ${timeoutMs}ms`));
@@ -460,7 +515,12 @@ export async function sendIpcRequest(endpoint, request, options = {}) {
     socket.once('error', (err) => finish(err));
     socket.once('close', () => finish(new Error('IPC connection closed before response arrived')));
     socket.once('connect', () => {
-      socket.write(`${JSON.stringify(payload)}\n`);
+      if (authToken) {
+        // Mutual challenge-response: authenticate the peer BEFORE sending any credential or RPC payload!
+        socket.write(`${JSON.stringify({ __ipc_handshake: true, clientNonce })}\n`);
+      } else {
+        socket.write(`${JSON.stringify(request)}\n`);
+      }
     });
     socket.on('data', (chunk) => {
       buf += decoder.write(chunk);
@@ -468,13 +528,41 @@ export async function sendIpcRequest(endpoint, request, options = {}) {
         finish(new Error('IPC response exceeded max byte limit'));
         return;
       }
-      const nl = buf.indexOf('\n');
-      if (nl >= 0) {
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        let parsed;
         try {
-          finish(null, JSON.parse(buf.slice(0, nl)));
+          parsed = JSON.parse(line);
         } catch (err) {
           finish(err);
+          return;
         }
+        if (phase === 'await_handshake') {
+          if (
+            !parsed
+            || parsed.__ipc_handshake_reply !== true
+            || parsed.authRequired !== true
+            || typeof parsed.serverNonce !== 'string'
+            || !/^[a-f0-9]{16,64}$/i.test(parsed.serverNonce)
+            || typeof parsed.serverProof !== 'string'
+          ) {
+            finish(new Error('IPC server failed mutual authentication handshake (unauthenticated or mismatched peer)'));
+            return;
+          }
+          const expectedServerProof = hmacProof(authToken, 'server', clientNonce, parsed.serverNonce);
+          if (!safeTokenEquals(expectedServerProof, parsed.serverProof)) {
+            finish(new Error('IPC server failed mutual authentication handshake (invalid server proof)'));
+            return;
+          }
+          const clientProof = hmacProof(authToken, 'client', clientNonce, parsed.serverNonce);
+          phase = 'await_rpc';
+          socket.write(`${JSON.stringify({ ...request, __ipc_client_proof: clientProof })}\n`);
+          continue;
+        }
+        finish(null, parsed);
+        return;
       }
     });
   });

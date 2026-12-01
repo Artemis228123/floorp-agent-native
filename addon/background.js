@@ -730,7 +730,7 @@ async function handleRpc(req) {
           }
         } catch {}
         const waiter = isSameDocHashOnly
-          ? { promise: Promise.resolve({ loaded: true, status: 'commit' }), cancel() {} }
+          ? (cancelActiveNavWaiter(params.tabId, 'superseded'), { promise: Promise.resolve({ loaded: true, status: 'commit' }), cancel() {} })
           : createTabReadyWaiter(params.tabId, params.url, waitUntil, params.timeoutMs, { expectNavigation: true });
         let updatedTab;
         try {
@@ -1169,7 +1169,16 @@ function scheduleReconnect() {
   }, wait);
 }
 
+function cancelActiveNavWaiter(tabId, reason = 'superseded') {
+  const prior = activeNavWaiters.get(tabId);
+  if (prior) {
+    prior.cancel(reason);
+  }
+}
+
 function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 15_000, options = {}) {
+  // ALWAYS supersede any overlapping in-flight waiter on this tab — including commit & non-HTTP fast paths!
+  cancelActiveNavWaiter(tabId, 'superseded');
   if (waitUntil === 'commit' || !/^https?:\/\//i.test(String(targetUrl ?? ''))) {
     return { promise: Promise.resolve({ loaded: true, status: 'commit' }), cancel() {} };
   }
@@ -1177,12 +1186,6 @@ function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 
   const maxWait = clampInt(timeoutMs, 15_000, 100, 30_000);
   const hasWebNav = Boolean(browser.webNavigation?.onCompleted);
   const seq = nextNavWaitSeq++;
-
-  // Supersede any overlapping in-flight waiter on the same tab so two navigations never resolve on one document!
-  const prior = activeNavWaiters.get(tabId);
-  if (prior) {
-    prior.cancel('superseded');
-  }
 
   let settled = false;
   let cancelFn = () => {};
@@ -1252,8 +1255,9 @@ function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 
     const onDcl = (details) => {
       if (details.tabId !== tabId || details.frameId !== 0) return;
       if (!details.url || details.url === 'about:blank') return;
-      // Ignore DOMContentLoaded from a previous in-flight document before our requested navigation committed!
+      // Ignore DOMContentLoaded from a previous in-flight document or mismatched URL!
       if (phase !== 'committed') return;
+      if (trackedUrl && details.url !== trackedUrl) return;
       if (waitUntil === 'domcontentloaded') {
         finish({ loaded: true, status: 'domcontentloaded', url: details.url });
       }
@@ -1263,6 +1267,7 @@ function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 
       if (details.tabId !== tabId || details.frameId !== 0) return;
       if (!details.url || details.url === 'about:blank') return;
       if (phase !== 'committed') return;
+      if (trackedUrl && details.url !== trackedUrl) return;
       if (waitUntil === 'load') {
         finish({ loaded: true, status: 'complete', url: details.url });
       }
@@ -1284,11 +1289,12 @@ function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 
     const onNavErr = (details) => {
       if (details.tabId !== tabId || details.frameId !== 0) return;
       if (!details.url || details.url === 'about:blank') return;
+      // Ignore ALL prior-document errors (abort or non-abort) arriving BEFORE our requested navigation even started!
+      if (phase === 'awaiting_start') return;
+      // Ignore errors belonging to a different URL once we are tracking a specific navigation URL
+      if (trackedUrl && details.url !== trackedUrl) return;
       const errStr = String(details.error ?? '');
       const isAbort = /2152398850|NS_BINDING_ABORTED|ABORT/i.test(errStr);
-      // Only ignore NS_BINDING_ABORTED from a superseded prior document BEFORE our requested navigation started!
-      if (isAbort && phase === 'awaiting_start') return;
-      if (isAbort && trackedUrl && details.url !== trackedUrl) return;
       finish({ loaded: false, status: isAbort ? 'aborted' : 'error', error: errStr });
     };
 

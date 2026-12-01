@@ -125,12 +125,12 @@ function getAllowedAddonRoots() {
   }
   const raw = Services.prefs.getStringPref(ALLOWED_ADDON_DIRS_PREF, '').trim();
   if (!raw) return [];
-  // Prefer JSON array encoding so legitimate directory names containing ';' never split into multiple roots!
+  // Prefer JSON array encoding so legitimate directory names containing ';' or trailing spaces are preserved verbatim!
   if (raw.startsWith('[')) {
     try {
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) return [];
-      return parsed.filter(s => typeof s === 'string' && s.trim() && !s.includes('\0')).map(s => s.trim());
+      return parsed.filter(s => typeof s === 'string' && s.length > 0 && !s.includes('\0'));
     } catch {
       return [];
     }
@@ -294,6 +294,7 @@ this.agentNative = class extends ExtensionAPI {
   #resourceRegistered = false;
   #directProc = null;
   #directConnectSeq = 0;
+  #directLaunchCount = 0;
   #directWriteQueue = [];
   #directInflightWrite = null;
   #directQueuedBytes = 0;
@@ -371,7 +372,9 @@ this.agentNative = class extends ExtensionAPI {
       proc.stdin.write(payloadBuf),
     ])
       .then(() => {
-        if (this.#directInflightWrite === item) this.#directInflightWrite = null;
+        // Ignore stale completions from a disconnected/replaced process so new queue accounting is never corrupted!
+        if (this.#directProc !== proc || this.#directInflightWrite !== item) return;
+        this.#directInflightWrite = null;
         this.#directQueuedBytes = Math.max(0, this.#directQueuedBytes - payloadLen);
         this.#directWriting = false;
         if (!item.settled) {
@@ -381,7 +384,8 @@ this.agentNative = class extends ExtensionAPI {
         this.#drainDirectWriteQueue(proc);
       })
       .catch((err) => {
-        if (this.#directInflightWrite === item) this.#directInflightWrite = null;
+        if (this.#directProc !== proc || this.#directInflightWrite !== item) return;
+        this.#directInflightWrite = null;
         this.#directQueuedBytes = Math.max(0, this.#directQueuedBytes - payloadLen);
         this.#directWriting = false;
         const msg = err?.message ?? 'Direct host write failed';
@@ -389,9 +393,7 @@ this.agentNative = class extends ExtensionAPI {
           item.settled = true;
           try { item.reject(new ExtensionError(msg)); } catch {}
         }
-        if (this.#directProc === proc) {
-          this.#closeDirectHost(msg, true);
-        }
+        this.#closeDirectHost(msg, true);
       });
   }
 
@@ -620,18 +622,25 @@ this.agentNative = class extends ExtensionAPI {
             throw new Error(`No ${DIRECT_HOST_CONFIG_PREF} configured`);
           }
           const seq = ++this.#directConnectSeq;
+          const isInitialHost = this.#directLaunchCount === 0;
+          this.#directLaunchCount++;
           this.#closeDirectHost('Reconnecting direct host', false);
           const args = [cfg.cliPath, 'native-host', '--session', cfg.session];
           if (cfg.allowPrivileged) args.push('--allow-privileged');
           if (cfg.routinesFile) args.push('--routines-file', cfg.routinesFile);
-          // Auth token & ready-file path are inherited strictly via env vars (never written to prefs/argv!)
-          const proc = await Subprocess.call({
+          // Pass FLOORP_AGENT_READY_FILE ONLY to the initial startup host; strip it on reconnects
+          // because the launcher deletes readyDir after startup (otherwise replacement hosts would hit ENOENT/EEXIST!)
+          const spawnOpts = {
             command: cfg.nodePath,
             arguments: args,
             workdir: cfg.workdir,
             environmentAppend: true,
             stderr: 'pipe',
-          });
+          };
+          if (!isInitialHost) {
+            spawnOpts.environment = { FLOORP_AGENT_READY_FILE: '' };
+          }
+          const proc = await Subprocess.call(spawnOpts);
           // Guard against concurrent connectDirectHost() calls or shutdown racing with Subprocess.call()
           if (seq !== this.#directConnectSeq) {
             try { proc.stdin.close().catch(() => {}); } catch {}
@@ -662,9 +671,10 @@ this.agentNative = class extends ExtensionAPI {
           if (encoded.byteLength > MAX_DIRECT_READ_BYTES) {
             throw new Error(`Direct host message (${encoded.byteLength}B) exceeds 1 MiB cap`);
           }
-          // Bounded backpressure: disconnect a stalled direct host before retaining unbounded ArrayBuffers in chrome RAM!
+          // Bounded backpressure (counting BOTH waiting items AND active in-flight write against the 64-item / 4 MiB cap!)
+          const totalPendingItems = this.#directWriteQueue.length + (this.#directInflightWrite ? 1 : 0);
           if (
-            this.#directWriteQueue.length >= MAX_DIRECT_QUEUE_ITEMS
+            totalPendingItems >= MAX_DIRECT_QUEUE_ITEMS
             || (this.#directQueuedBytes + encoded.byteLength) > MAX_DIRECT_QUEUE_BYTES
           ) {
             this.#closeDirectHost('Direct host write queue ceiling exceeded (stalled host)', true);

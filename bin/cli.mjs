@@ -13,14 +13,14 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { closeSync, constants as fsConstants, existsSync, lstatSync, openSync, readFileSync, statSync, writeSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, statSync, writeSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { FloorpNativeRuntime } from '../host/browser-simulator.mjs';
 import { buildInstallPlan, stageInstallFiles } from '../host/installer.mjs';
-import { defaultIpcEndpoint, sendIpcRequest, startIpcDaemon } from '../host/ipc-server.mjs';
+import { defaultIpcEndpoint, sendIpcRequest, startIpcDaemon, validateAuthToken } from '../host/ipc-server.mjs';
 import { discoverGeckoBinaries, launchGeckoBrowser } from '../host/launcher.mjs';
 import { LiveNativeMessagingBridge } from '../host/live-bridge.mjs';
 import { createMcpHandler } from '../host/mcp-server.mjs';
@@ -94,22 +94,34 @@ export function resolveAuthToken(flags, env = process.env) {
       throw new Error('--token-file requires a file path');
     }
     const tf = path.resolve(flags['token-file'].trim());
-    const st = lstatSync(tf);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      throw new Error(`--token-file must reference a regular non-symlink file: ${tf}`);
+    // Open ONCE with O_NOFOLLOW (where supported) and validate via fstatSync on the opened descriptor!
+    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    let fd = null;
+    try {
+      fd = openSync(tf, openFlags);
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        throw new Error(`--token-file must reference a regular file: ${tf}`);
+      }
+      if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+        throw new Error(`--token-file must not be group/world readable (set chmod 0600): ${tf}`);
+      }
+      const raw = readFileSync(fd, 'utf8').replace(/\r?\n$/, '');
+      return validateAuthToken(raw, '--token-file');
+    } finally {
+      if (fd !== null) {
+        try { closeSync(fd); } catch {}
+      }
     }
-    if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
-      throw new Error(`--token-file must not be group/world readable (set chmod 0600): ${tf}`);
+  }
+  if (flags.token !== undefined) {
+    if (typeof flags.token !== 'string') {
+      throw new Error('--token requires a string credential');
     }
-    const tok = readFileSync(tf, 'utf8').trim();
-    if (!tok) throw new Error(`--token-file is empty: ${tf}`);
-    return tok;
+    return validateAuthToken(flags.token, '--token');
   }
-  if (typeof flags.token === 'string' && flags.token.trim()) {
-    return flags.token.trim();
-  }
-  if (typeof env.FLOORP_AGENT_TOKEN === 'string' && env.FLOORP_AGENT_TOKEN.trim()) {
-    return env.FLOORP_AGENT_TOKEN.trim();
+  if (env.FLOORP_AGENT_TOKEN !== undefined && env.FLOORP_AGENT_TOKEN !== '') {
+    return validateAuthToken(env.FLOORP_AGENT_TOKEN, 'FLOORP_AGENT_TOKEN');
   }
   return undefined;
 }
@@ -581,7 +593,8 @@ async function main() {
       process.exit(0);
     };
     process.stdin.once('end', shutdown);
-    process.on('SIGINT', shutdown);
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
     return;
   }
 
@@ -691,8 +704,9 @@ async function main() {
       await launched.close();
       process.exit(0);
     };
-    launched.onExit(() => {
-      void launched.close().finally(() => process.exit(0));
+    launched.onExit(({ code }) => {
+      const exitStatus = typeof code === 'number' && code !== 0 ? code : 0;
+      void launched.close().finally(() => process.exit(exitStatus));
     });
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
