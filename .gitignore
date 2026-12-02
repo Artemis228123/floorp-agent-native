@@ -2,3 +2,5 @@
 node_modules/
 AppData/
 *.log
+.worktrees/
+*.tgz

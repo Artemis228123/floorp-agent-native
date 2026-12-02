@@ -1,11 +1,23 @@
 {
   "name": "floorp-agent-native",
   "version": "0.1.0",
-  "description": "Zero-DevTools, token-compact, leak-bounded agent-native control layer and embedded runtime for Floorp/Firefox.",
+  "description": "Direct Gecko automation and MCP server for Floorp and Firefox Unbranded ESR via a privileged Experiment add-on, JSWindowActor snapshots, and self-healing routines.",
   "type": "module",
   "engines": {
     "node": ">=24.0.0"
   },
+  "files": [
+    "addon/",
+    "bin/",
+    "har-buffer/",
+    "host/",
+    "protocol/",
+    "routines/",
+    "snapshot-engine/",
+    "ui/",
+    "LICENSE",
+    "README.md"
+  ],
   "bin": {
     "floorp-agent": "./bin/cli.mjs"
   },
