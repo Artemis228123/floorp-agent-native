@@ -13,7 +13,7 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, statSync, writeSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -734,7 +734,15 @@ async function main() {
   ].join('\n'));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const invokedDirectly = Boolean(process.argv[1]) && (() => {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+})();
+
+if (invokedDirectly) {
   main().catch((err) => {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);
