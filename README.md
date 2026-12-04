@@ -79,11 +79,11 @@ Playwright and CDP MCP servers already extract accessibility trees and isolate c
 flowchart LR
     Agents["External Agents (MCP / CLI)"] <--> IPC["Local IPC Broker (Named Pipe / 0600 Unix Socket + Token)"]
     Sidebar["In-Browser Agent Sidebar"] <--> BG
-    IPC <-->|4-byte LE Framing (Subprocess.sys.mjs or Native Messaging)| BG["Privileged Add-on (addon/background.js)"]
-    BG --> Exp["Gecko Experiment API (Services.prefs · AddonManager · resource:// actors)"]
-    BG --> Native["WebExtensions (contextualIdentities · cookies · webRequest)"]
-    BG <--> Actors["JSWindowActorParent / Child (WeakRef @eN · Readability)"]
-    Native --> HAR["Bounded HAR 1.2 Ring Buffer (< 900 KiB chunks)"]
+    IPC <-->|"4-byte LE Framing: Subprocess or Native Messaging"| BG["Privileged Add-on (addon/background.js)"]
+    BG --> Exp["Gecko Experiment API (Services.prefs, AddonManager, resource actors)"]
+    BG --> Native["WebExtensions (contextualIdentities, cookies, webRequest)"]
+    BG <--> Actors["JSWindowActorParent / Child (WeakRef @eN, Readability)"]
+    Native --> HAR["Bounded HAR 1.2 Ring Buffer (900 KiB max chunks)"]
 ```
 
 - **Chrome process (`addon/experiment/api.js`, `AgentNativeParent.sys.mjs`):** Registers per-tab actors, connects to the host over `Subprocess.sys.mjs` (or Native Messaging), and enforces opt-in guards around `Services.prefs` and `AddonManager`.
