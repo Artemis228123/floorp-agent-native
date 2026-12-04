@@ -38,5 +38,13 @@
     "accessibility-tree",
     "containers"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "homepage": "https://github.com/Artemis228123/floorp-agent-native#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Artemis228123/floorp-agent-native.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Artemis228123/floorp-agent-native/issues"
+  }
 }
