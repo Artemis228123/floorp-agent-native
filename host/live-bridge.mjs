@@ -10,7 +10,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import {
   createCapabilityPolicy,
@@ -23,6 +23,9 @@ import {
   createResponse,
   ERROR_CODES,
   MAX_NATIVE_MESSAGE_BYTES,
+  MAX_UPLOAD_FILE_BYTES,
+  MAX_UPLOAD_FILES,
+  MAX_UPLOAD_TOTAL_BYTES,
   METHODS,
   validateIncomingRequest,
 } from '../protocol/schema.mjs';
@@ -39,7 +42,9 @@ const TAB_TARGETED_METHODS = new Set([
   METHODS.PAGE_PEEK_SNAPSHOT,
   METHODS.PAGE_DIFF,
   METHODS.PAGE_RAW_HTML,
+  METHODS.PAGE_SCREENSHOT,
   METHODS.PAGE_ACT,
+  METHODS.PAGE_UPLOAD,
   METHODS.PAGE_WAIT_FOR,
   METHODS.HAR_EXPORT,
   METHODS.HAR_CLEAR,
@@ -77,6 +82,66 @@ function checkSessionAddonRoots(filePath, temporary, sessionRoots) {
   });
   if (!isPathWithinRoots(canonicalTarget, canonicalRoots)) {
     return 'Add-on filePath is outside session-configured allowedAddonDirs';
+  }
+  return null;
+}
+
+function checkSessionUploadFiles(files, sessionRoots) {
+  if (!Array.isArray(sessionRoots) || sessionRoots.length === 0) {
+    return 'File upload blocked: configure --allow-upload-dir (allowedUploadDirs) before using page.upload';
+  }
+  if (!Array.isArray(files) || files.length === 0) {
+    return 'page.upload requires a non-empty array of local file paths';
+  }
+  if (files.length > MAX_UPLOAD_FILES) {
+    return `page.upload supports at most ${MAX_UPLOAD_FILES} files per call`;
+  }
+  const canonicalRoots = sessionRoots.map((r) => {
+    const resolved = path.resolve(String(r));
+    try {
+      return existsSync(resolved) ? realpathSync(resolved) : resolved;
+    } catch {
+      return resolved;
+    }
+  });
+  let totalBytes = 0;
+  for (const filePath of files) {
+    if (typeof filePath !== 'string' || filePath.trim() === '' || filePath.includes('\0')) {
+      return 'Upload filePath must be a non-empty local path without null bytes';
+    }
+    if (/^(?:\\\\|\/\/)/.test(filePath)) {
+      return 'Upload filePath must be a local filesystem path (UNC/network/device paths are forbidden)';
+    }
+    const isAbs = process.platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(filePath) : filePath.startsWith('/');
+    if (!isAbs) {
+      return 'Upload filePath must be an absolute local path';
+    }
+    const segments = process.platform === 'win32' ? filePath.split(/[\\/]/) : filePath.split('/');
+    if (segments.includes('..')) {
+      return 'Upload filePath must not contain parent-directory traversal ("..")';
+    }
+    const resolved = path.resolve(filePath);
+    if (!existsSync(resolved)) {
+      return `Upload filePath does not exist: ${filePath}`;
+    }
+    if (lstatSync(resolved).isSymbolicLink()) {
+      return 'Upload filePath must not be a symbolic link';
+    }
+    const canonicalTarget = realpathSync(resolved);
+    if (!isPathWithinRoots(canonicalTarget, canonicalRoots)) {
+      return 'Upload filePath is outside session-configured allowedUploadDirs';
+    }
+    const st = statSync(canonicalTarget);
+    if (!st.isFile()) {
+      return 'Upload filePath must reference a regular file';
+    }
+    if (st.size > MAX_UPLOAD_FILE_BYTES) {
+      return `Upload file "${path.basename(canonicalTarget)}" (${st.size}B) exceeds max file size (${MAX_UPLOAD_FILE_BYTES}B)`;
+    }
+    totalBytes += st.size;
+    if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+      return `Total upload size (${totalBytes}B) exceeds ceiling (${MAX_UPLOAD_TOTAL_BYTES}B)`;
+    }
   }
   return null;
 }
@@ -238,6 +303,16 @@ export class LiveNativeMessagingBridge {
       }
     }
 
+    if (check.method === METHODS.PAGE_UPLOAD) {
+      const uploadErr = checkSessionUploadFiles(
+        normalizedParams.files,
+        this.#policy.getAllowedUploadDirs(),
+      );
+      if (uploadErr) {
+        return createErrorResponse(check.id, ERROR_CODES.PERMISSION_DENIED, uploadErr);
+      }
+    }
+
     if (check.method === METHODS.AGENT_RUN) {
       try {
         return createResponse(check.id, await this.#agentRunner.runTask(normalizedParams));
@@ -298,6 +373,8 @@ export class LiveNativeMessagingBridge {
         const defaultWait = check.method === METHODS.PAGE_WAIT_FOR ? 5000 : 15_000;
         const waitMs = clampFiniteInt(forwardParams.timeoutMs, defaultWait, 50, 30_000, 'timeoutMs');
         timeoutOverrideMs = Math.max(this.#timeoutMs, waitMs + 5000);
+      } else if (check.method === METHODS.PAGE_SCREENSHOT || check.method === METHODS.PAGE_UPLOAD) {
+        timeoutOverrideMs = Math.max(this.#timeoutMs, 25_000);
       }
 
       const browserReply = await this.#sendRawToBrowser(check.method, forwardParams, timeoutOverrideMs);

@@ -54,6 +54,9 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(apiSource, /AddonManager/, 'api.js must expose native AddonManager');
   assert.match(apiSource, /validateAddonInstallPath/, 'api.js must validate addon install paths');
   assert.match(apiSource, /allowedAddonDirs/, 'api.js must enforce allowlisted addon dirs');
+  assert.match(apiSource, /ALLOWED_UPLOAD_DIRS_PREF\s*=\s*'extensions\.agentNative\.allowedUploadDirs'/, 'api.js must enforce allowlisted upload dirs');
+  assert.match(apiSource, /validateUploadFilePath/, 'api.js must validate upload file paths against allowedUploadDirs without symlinks');
+  assert.match(apiSource, /uploadFilesToTab\s*:/, 'api.js must expose uploadFilesToTab');
   assert.match(apiSource, /Services\.appinfo\?\.OS\s*\?\?\s*''\)\s*===\s*'WINNT'/, 'api.js must preserve exact case and literal backslashes on all non-Windows filesystems including Darwin');
   assert.match(apiSource, /Refusing to disable active agent-native/, 'api.js must prevent self-lockout disable');
 
@@ -97,6 +100,11 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(childActor, /obs\.disconnect\(\)/, 'child actor waitFor must disconnect all MutationObservers on finish/abort');
   assert.match(childActor, /catch \(obsErr\)/, 'child actor waitFor must catch observe() exceptions and clean up listeners');
   assert.match(childActor, /navigated:\s*true/, 'child actor waitFor must tag pagehide/abort transitions with navigated: true for cross-document retries');
+  assert.match(childActor, /AgentNative:Upload/, 'child actor must handle Fission-safe AgentNative:Upload via DataTransfer');
+  assert.match(childActor, /AgentNative:ViewportMetrics/, 'child actor must expose ViewportMetrics for bounded fullPage screenshots');
+  assert.match(childActor, /wrapReflectors:\s*true/, 'child actor HTML5 DragEvent must clone init dict with wrapReflectors: true for DataTransfer');
+  assert.match(childActor, /action === 'clickAt'/, 'child actor must support coordinate clickAt');
+  assert.match(childActor, /action === 'dragAndDrop'/, 'child actor must support ref and coordinate dragAndDrop');
 
   const bgSource = readFileSync(path.join(ROOT, 'addon', 'background.js'), 'utf8');
   assert.match(bgSource, /onHeadersReceived\.addListener/, 'background.js must attach StreamFilter in onHeadersReceived for non-3xx textual bodies');
@@ -135,6 +143,9 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(bgSource, /extensions\.agentNative\./, 'background.js prefs.restore must skip protected control-plane prefs');
   assert.match(bgSource, /async function runWaitForAcrossNavigations/, 'background.js page.waitFor must follow cross-document navigations cleanly');
   assert.match(bgSource, /function waitForCrossDocumentReady/, 'background.js must wait for cross-document readiness before re-querying actors');
+  assert.match(bgSource, /async function captureBoundedTabScreenshot/, 'background.js must implement bounded adaptive captureTab screenshots');
+  assert.match(bgSource, /browser\.tabs\.captureTab/, 'background.js must use native Gecko browser.tabs.captureTab');
+  assert.match(bgSource, /case 'page\.upload':/, 'background.js must wire allowlisted page.upload');
 
   const combined = `${apiSource}\n${childActor}\n${bgSource}`;
   assert.doesNotMatch(combined, /remote-debugging-port|DevToolsClient|CDPClient|solveCaptcha|bypassTurnstile/i);

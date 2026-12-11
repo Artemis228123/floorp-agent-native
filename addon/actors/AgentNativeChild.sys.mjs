@@ -53,7 +53,7 @@ function inferRole(el, tag) {
     const type = String(el.type ?? 'text').toLowerCase();
     if (type === 'checkbox') return 'checkbox';
     if (type === 'radio') return 'radio';
-    if (type === 'submit' || type === 'button' || type === 'reset') return 'button';
+    if (type === 'submit' || type === 'button' || type === 'reset' || type === 'file') return 'button';
     if (type === 'search') return 'searchbox';
     if (type === 'range') return 'slider';
     return 'textbox';
@@ -150,6 +150,10 @@ export class AgentNativeChild extends JSWindowActorChild {
         return this.#extractBoundedRawHtml(message.data ?? {});
       case 'AgentNative:Act':
         return this.#performAction(message.data ?? {});
+      case 'AgentNative:Upload':
+        return this.#uploadFiles(message.data ?? {});
+      case 'AgentNative:ViewportMetrics':
+        return this.#getViewportMetrics();
       case 'AgentNative:WaitFor':
         return this.#waitForCondition(message.data ?? {});
       case 'AgentNative:ClearRefs':
@@ -558,13 +562,135 @@ export class AgentNativeChild extends JSWindowActorChild {
     };
   }
 
+  #elementAtPointPiercingShadow(cx, cy) {
+    let topEl = this.document.elementFromPoint(cx, cy);
+    let depth = 0;
+    while (topEl && topEl.shadowRoot && depth < MAX_SHADOW_DEPTH) {
+      depth++;
+      const inner = typeof topEl.shadowRoot.elementFromPoint === 'function'
+        ? topEl.shadowRoot.elementFromPoint(cx, cy)
+        : null;
+      if (!inner || inner === topEl) break;
+      topEl = inner;
+    }
+    return topEl;
+  }
+
+  #dispatchPointerOrMouse(target, kind, type, init) {
+    if (!target) return;
+    const win = this.contentWindow;
+    const Ctor = kind === 'pointer'
+      ? (win.PointerEvent ?? win.MouseEvent)
+      : win.MouseEvent;
+    if (typeof Ctor !== 'function') return;
+    const opts = Cu.cloneInto(init, win);
+    target.dispatchEvent(new Ctor(type, opts));
+  }
+
+  #getViewportMetrics() {
+    const win = this.contentWindow;
+    const doc = this.document;
+    const de = doc.documentElement;
+    const body = doc.body;
+    const innerWidth = Math.max(1, Math.round(win.innerWidth || 0));
+    const innerHeight = Math.max(1, Math.round(win.innerHeight || 0));
+    const scrollWidth = Math.max(innerWidth, Math.round(de?.scrollWidth || 0), Math.round(body?.scrollWidth || 0));
+    const scrollHeight = Math.max(innerHeight, Math.round(de?.scrollHeight || 0), Math.round(body?.scrollHeight || 0));
+    return {
+      innerWidth,
+      innerHeight,
+      scrollWidth,
+      scrollHeight,
+      scrollX: Math.round(win.scrollX || 0),
+      scrollY: Math.round(win.scrollY || 0),
+      devicePixelRatio: Number(win.devicePixelRatio || 1),
+    };
+  }
+
+  #uploadFiles(data) {
+    const { ref, files, expectedVersion, expectedOrigin, expectedUrl } = data;
+    if (expectedVersion !== undefined && expectedVersion !== this.#epoch) {
+      return { ok: false, code: 'STALE_REF', error: `Stale snapshot version ${expectedVersion}; re-snapshot first.` };
+    }
+    const el = this.#refToWeak.get(ref)?.deref();
+    if (!el || !el.isConnected || el.ownerDocument !== this.document) {
+      this.#refToWeak.delete(ref);
+      return { ok: false, code: 'STALE_REF', error: `Element ${ref} is detached or expired; re-snapshot first.` };
+    }
+    const liveHref = this.document?.location?.href ?? '';
+    if (expectedOrigin) {
+      let liveOrigin = '';
+      try { liveOrigin = new URL(liveHref).origin; } catch {}
+      if (liveOrigin !== expectedOrigin) {
+        return { ok: false, code: 'STALE_REF', error: 'Document origin changed before file upload.' };
+      }
+    }
+    if (expectedUrl) {
+      const canon = (raw) => {
+        try { return new URL(String(raw)).href; } catch { return String(raw ?? ''); }
+      };
+      if (canon(liveHref) !== canon(expectedUrl)) {
+        return { ok: false, code: 'STALE_REF', error: 'Document URL changed before file upload.' };
+      }
+    }
+    const tag = el.tagName?.toLowerCase() ?? '';
+    const inputType = tag === 'input' ? String(el.type ?? '').toLowerCase() : '';
+    if (tag !== 'input' || inputType !== 'file') {
+      return { ok: false, code: 'INVALID_ACTION', error: `page.upload requires an <input type="file"> control, not <${tag}${inputType ? ` type="${inputType}"` : ''}>` };
+    }
+    if (Boolean(el.disabled) || el.getAttribute?.('aria-disabled') === 'true') {
+      return { ok: false, code: 'ELEMENT_NOT_ACTIONABLE', error: `Element ${ref} is disabled` };
+    }
+    if (!Array.isArray(files) || files.length === 0) {
+      return { ok: false, code: 'INVALID_ACTION', error: 'page.upload requires at least one file payload' };
+    }
+    if (files.length > 1 && !el.multiple) {
+      return { ok: false, code: 'INVALID_ACTION', error: `Element ${ref} does not accept multiple files (missing "multiple" attribute)` };
+    }
+
+    const win = this.contentWindow;
+    const dt = new win.DataTransfer();
+    const attached = [];
+    for (const f of files) {
+      const clonedBytes = Cu.cloneInto(f.bytes, win);
+      const parts = new win.Array();
+      parts.push(clonedBytes);
+      const fileOpts = Cu.cloneInto({
+        type: String(f.mimeType || 'application/octet-stream'),
+        lastModified: Number.isFinite(Number(f.lastModified)) ? Number(f.lastModified) : Date.now(),
+      }, win);
+      const fileObj = new win.File(parts, String(f.name || 'upload.bin'), fileOpts);
+      dt.items.add(fileObj);
+      attached.push({
+        name: String(fileObj.name),
+        size: Number(fileObj.size),
+        type: String(fileObj.type),
+      });
+    }
+    el.files = dt.files;
+    const evInit = Cu.cloneInto({ bubbles: true }, win);
+    el.dispatchEvent(new win.Event('input', evInit));
+    el.dispatchEvent(new win.Event('change', evInit));
+    return { ok: true, ref, action: 'upload', files: attached };
+  }
+
   #performAction(data) {
     const {
       ref,
+      targetRef,
       action,
       value,
       key,
       deltaY,
+      x,
+      y,
+      fromX,
+      fromY,
+      toX,
+      toY,
+      button,
+      clickCount,
+      steps,
       expectedVersion,
       expectedOrigin,
       expectedUrl,
@@ -575,6 +701,180 @@ export class AgentNativeChild extends JSWindowActorChild {
       const scrollOpts = Cu.cloneInto({ top: clampInt(deltaY, 480, -20_000, 20_000), behavior: 'instant' }, this.contentWindow);
       this.contentWindow.scrollBy(scrollOpts);
       return { ok: true, action: 'scroll', scrollY: this.contentWindow.scrollY };
+    }
+    const readCoord = (val) => {
+      if (val === undefined || val === null || val === '' || typeof val === 'boolean') return null;
+      const n = Number(val);
+      if (!Number.isFinite(n)) return null;
+      return Math.min(20_000, Math.max(-20_000, n));
+    };
+    const elementCenter = (node) => {
+      const r = node.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    };
+    if (action === 'clickAt') {
+      const cx = readCoord(x);
+      const cy = readCoord(y);
+      if (cx === null || cy === null) {
+        return { ok: false, code: 'INVALID_ACTION', error: 'Action "clickAt" requires finite numeric x and y coordinates' };
+      }
+      const btn = clampInt(button, 0, 0, 2);
+      const clicks = clampInt(clickCount, 1, 1, 2);
+      const hit = this.#elementAtPointPiercingShadow(cx, cy) ?? this.document.body ?? this.document.documentElement;
+      if (!hit) {
+        return { ok: false, code: 'ELEMENT_NOT_ACTIONABLE', error: `No target element found at (${cx}, ${cy})` };
+      }
+      const base = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: btn, buttons: btn === 2 ? 2 : btn === 1 ? 4 : 1 };
+      this.#dispatchPointerOrMouse(hit, 'pointer', 'pointermove', { ...base, buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      this.#dispatchPointerOrMouse(hit, 'mouse', 'mousemove', { ...base, buttons: 0 });
+      for (let d = 1; d <= clicks; d++) {
+        this.#dispatchPointerOrMouse(hit, 'pointer', 'pointerdown', { ...base, detail: d, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+        this.#dispatchPointerOrMouse(hit, 'mouse', 'mousedown', { ...base, detail: d });
+        this.#dispatchPointerOrMouse(hit, 'pointer', 'pointerup', { ...base, buttons: 0, detail: d, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+        this.#dispatchPointerOrMouse(hit, 'mouse', 'mouseup', { ...base, buttons: 0, detail: d });
+        if (btn === 0) {
+          this.#dispatchPointerOrMouse(hit, 'mouse', 'click', { ...base, buttons: 0, detail: d });
+        }
+      }
+      if (btn === 0 && clicks === 2) {
+        this.#dispatchPointerOrMouse(hit, 'mouse', 'dblclick', { ...base, buttons: 0, detail: 2 });
+      } else if (btn === 2) {
+        this.#dispatchPointerOrMouse(hit, 'mouse', 'contextmenu', { ...base, buttons: 0, detail: 1 });
+      }
+      return {
+        ok: true,
+        action: 'clickAt',
+        x: cx,
+        y: cy,
+        button: btn,
+        clickCount: clicks,
+        targetTag: hit.tagName?.toLowerCase() ?? '',
+        ...(hit.id ? { targetId: String(hit.id) } : {}),
+      };
+    }
+    if (action === 'hover' && !ref) {
+      const cx = readCoord(x);
+      const cy = readCoord(y);
+      if (cx === null || cy === null) {
+        return { ok: false, code: 'INVALID_ACTION', error: 'Action "hover" requires either ref or finite numeric x and y coordinates' };
+      }
+      const hit = this.#elementAtPointPiercingShadow(cx, cy) ?? this.document.body ?? this.document.documentElement;
+      if (!hit) {
+        return { ok: false, code: 'ELEMENT_NOT_ACTIONABLE', error: `No target element found at (${cx}, ${cy})` };
+      }
+      const base = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, buttons: 0 };
+      const noBubble = { bubbles: false, cancelable: false, composed: true, clientX: cx, clientY: cy, buttons: 0 };
+      this.#dispatchPointerOrMouse(hit, 'pointer', 'pointerover', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      this.#dispatchPointerOrMouse(hit, 'pointer', 'pointerenter', { ...noBubble, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      this.#dispatchPointerOrMouse(hit, 'mouse', 'mouseover', base);
+      this.#dispatchPointerOrMouse(hit, 'mouse', 'mouseenter', noBubble);
+      this.#dispatchPointerOrMouse(hit, 'pointer', 'pointermove', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      this.#dispatchPointerOrMouse(hit, 'mouse', 'mousemove', base);
+      return {
+        ok: true,
+        action: 'hover',
+        x: cx,
+        y: cy,
+        targetTag: hit.tagName?.toLowerCase() ?? '',
+      };
+    }
+    if (action === 'dragAndDrop') {
+      const stepCount = clampInt(steps, 5, 1, 30);
+      let srcEl = null;
+      let dstEl = null;
+      let sx = readCoord(fromX);
+      let sy = readCoord(fromY);
+      let dx = readCoord(toX);
+      let dy = readCoord(toY);
+
+      if (ref || targetRef) {
+        if (expectedVersion !== undefined && expectedVersion !== this.#epoch) {
+          return { ok: false, code: 'STALE_REF', error: `Stale snapshot version ${expectedVersion}; re-snapshot first.` };
+        }
+        if (ref) {
+          srcEl = this.#refToWeak.get(ref)?.deref();
+          if (!srcEl || !srcEl.isConnected || srcEl.ownerDocument !== this.document) {
+            this.#refToWeak.delete(ref);
+            return { ok: false, code: 'STALE_REF', error: `Source element ${ref} is detached or expired; re-snapshot first.` };
+          }
+          const srcState = this.#checkActionability(srcEl);
+          if (!srcState.actionable) {
+            return { ok: false, code: srcState.obscuredBy ? 'ELEMENT_OBSCURED' : 'ELEMENT_NOT_ACTIONABLE', error: `Source element ${ref} is not actionable` };
+          }
+          const c = elementCenter(srcEl);
+          if (sx === null) sx = c.x;
+          if (sy === null) sy = c.y;
+        }
+        if (targetRef) {
+          dstEl = this.#refToWeak.get(targetRef)?.deref();
+          if (!dstEl || !dstEl.isConnected || dstEl.ownerDocument !== this.document) {
+            this.#refToWeak.delete(targetRef);
+            return { ok: false, code: 'STALE_REF', error: `Target element ${targetRef} is detached or expired; re-snapshot first.` };
+          }
+          const dstState = this.#checkActionability(dstEl);
+          if (!dstState.actionable) {
+            return { ok: false, code: dstState.obscuredBy ? 'ELEMENT_OBSCURED' : 'ELEMENT_NOT_ACTIONABLE', error: `Target element ${targetRef} is not actionable` };
+          }
+          const c = elementCenter(dstEl);
+          if (dx === null) dx = c.x;
+          if (dy === null) dy = c.y;
+        }
+      }
+
+      if (sx === null || sy === null || dx === null || dy === null) {
+        return { ok: false, code: 'INVALID_ACTION', error: 'Action "dragAndDrop" requires either (ref + targetRef) or finite (fromX, fromY, toX, toY) coordinates' };
+      }
+
+      const startTarget = srcEl ?? this.#elementAtPointPiercingShadow(sx, sy) ?? this.document.body ?? this.document.documentElement;
+      const endTarget = dstEl ?? this.#elementAtPointPiercingShadow(dx, dy) ?? startTarget;
+      if (!startTarget || !endTarget) {
+        return { ok: false, code: 'ELEMENT_NOT_ACTIONABLE', error: 'Unable to resolve dragAndDrop start or end element' };
+      }
+
+      const startInit = { bubbles: true, cancelable: true, composed: true, clientX: sx, clientY: sy, button: 0, buttons: 1 };
+      this.#dispatchPointerOrMouse(startTarget, 'pointer', 'pointermove', { ...startInit, buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      this.#dispatchPointerOrMouse(startTarget, 'mouse', 'mousemove', { ...startInit, buttons: 0 });
+      this.#dispatchPointerOrMouse(startTarget, 'pointer', 'pointerdown', { ...startInit, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      this.#dispatchPointerOrMouse(startTarget, 'mouse', 'mousedown', startInit);
+
+      for (let i = 1; i <= stepCount; i++) {
+        const ratio = i / stepCount;
+        const mx = Math.round(sx + (dx - sx) * ratio);
+        const my = Math.round(sy + (dy - sy) * ratio);
+        const curTarget = (i === stepCount ? endTarget : (this.#elementAtPointPiercingShadow(mx, my) ?? startTarget));
+        const moveInit = { bubbles: true, cancelable: true, composed: true, clientX: mx, clientY: my, button: 0, buttons: 1 };
+        this.#dispatchPointerOrMouse(curTarget, 'pointer', 'pointermove', { ...moveInit, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+        this.#dispatchPointerOrMouse(curTarget, 'mouse', 'mousemove', moveInit);
+      }
+
+      const endInit = { bubbles: true, cancelable: true, composed: true, clientX: dx, clientY: dy, button: 0, buttons: 0 };
+      this.#dispatchPointerOrMouse(endTarget, 'pointer', 'pointerup', { ...endInit, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      this.#dispatchPointerOrMouse(endTarget, 'mouse', 'mouseup', endInit);
+
+      // Also dispatch HTML5 Drag-and-Drop events when DragEvent & DataTransfer are available (for Kanban/sortable lists)
+      try {
+        const win = this.contentWindow;
+        if (typeof win.DragEvent === 'function' && typeof win.DataTransfer === 'function') {
+          const dt = new win.DataTransfer();
+          const dStart = Cu.cloneInto({ bubbles: true, cancelable: true, composed: true, clientX: sx, clientY: sy, dataTransfer: dt }, win, { wrapReflectors: true });
+          const dEnd = Cu.cloneInto({ bubbles: true, cancelable: true, composed: true, clientX: dx, clientY: dy, dataTransfer: dt }, win, { wrapReflectors: true });
+          startTarget.dispatchEvent(new win.DragEvent('dragstart', dStart));
+          endTarget.dispatchEvent(new win.DragEvent('dragenter', dEnd));
+          endTarget.dispatchEvent(new win.DragEvent('dragover', dEnd));
+          endTarget.dispatchEvent(new win.DragEvent('drop', dEnd));
+          startTarget.dispatchEvent(new win.DragEvent('dragend', dEnd));
+        }
+      } catch {
+        // Pointer/mouse sequence already succeeded for canvas/slider widgets
+      }
+
+      return {
+        ok: true,
+        action: 'dragAndDrop',
+        from: { x: sx, y: sy, ...(ref ? { ref } : {}) },
+        to: { x: dx, y: dy, ...(targetRef ? { ref: targetRef } : {}) },
+        steps: stepCount,
+      };
     }
     if (expectedVersion !== undefined && expectedVersion !== this.#epoch) {
       return { ok: false, code: 'STALE_REF', error: `Stale snapshot version ${expectedVersion}; re-snapshot first.` };
@@ -658,6 +958,32 @@ export class AgentNativeChild extends JSWindowActorChild {
       if (!postFocus.ok) return postFocus;
       el.click();
       return { ok: true, ref, action };
+    }
+    if (action === 'doubleClick') {
+      focusTarget();
+      const postFocus = verifyActionInvariants();
+      if (!postFocus.ok) return postFocus;
+      const c = elementCenter(el);
+      const base = { bubbles: true, cancelable: true, composed: true, clientX: c.x, clientY: c.y, button: 0 };
+      for (let d = 1; d <= 2; d++) {
+        this.#dispatchPointerOrMouse(el, 'mouse', 'mousedown', { ...base, buttons: 1, detail: d });
+        this.#dispatchPointerOrMouse(el, 'mouse', 'mouseup', { ...base, buttons: 0, detail: d });
+        this.#dispatchPointerOrMouse(el, 'mouse', 'click', { ...base, buttons: 0, detail: d });
+      }
+      this.#dispatchPointerOrMouse(el, 'mouse', 'dblclick', { ...base, buttons: 0, detail: 2 });
+      return { ok: true, ref, action, x: c.x, y: c.y };
+    }
+    if (action === 'hover') {
+      const c = elementCenter(el);
+      const base = { bubbles: true, cancelable: true, composed: true, clientX: c.x, clientY: c.y, buttons: 0 };
+      const noBubble = { bubbles: false, cancelable: false, composed: true, clientX: c.x, clientY: c.y, buttons: 0 };
+      this.#dispatchPointerOrMouse(el, 'pointer', 'pointerover', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      this.#dispatchPointerOrMouse(el, 'pointer', 'pointerenter', { ...noBubble, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      this.#dispatchPointerOrMouse(el, 'mouse', 'mouseover', base);
+      this.#dispatchPointerOrMouse(el, 'mouse', 'mouseenter', noBubble);
+      this.#dispatchPointerOrMouse(el, 'pointer', 'pointermove', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      this.#dispatchPointerOrMouse(el, 'mouse', 'mousemove', base);
+      return { ok: true, ref, action, x: c.x, y: c.y };
     }
     if (action === 'fill') {
       focusTarget();

@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createAutoLaunchRuntimeProxy, parseArgs, startWorkbenchServer } from '../../bin/cli.mjs';
+import { createAutoLaunchRuntimeProxy, parseArgs, resolveAllowUploadDirsFlag, startWorkbenchServer } from '../../bin/cli.mjs';
 import { FloorpNativeRuntime } from '../../host/browser-simulator.mjs';
 import { defaultIpcEndpoint, sendIpcRequest, startIpcDaemon } from '../../host/ipc-server.mjs';
 import { createMcpHandler } from '../../host/mcp-server.mjs';
 import { attachNativeMessagingStreams, encodeNativeMessage, NativeMessageDecoder } from '../../host/native-messaging.mjs';
+import { ALL_CAPABILITIES, createCapabilityPolicy } from '../../protocol/capabilities.mjs';
 import { createRequest, ERROR_CODES, METHODS } from '../../protocol/schema.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -259,4 +262,159 @@ test('MCP auto-launch proxy is lazy, coalesces concurrent first calls, recovers 
   await proxy.close();
   await proxy.close();
   assert.equal(closes, 1, 'close() must be idempotent');
+});
+
+test('MCP browser_screenshot (ImageContent), pointer/drag actions, and allowlist-guarded browser_upload', async () => {
+  const parsedDirs = parseArgs(['node', 'bin/cli.mjs', 'mcp', '--allow-upload-dir', '/tmp/a', '--allow-upload-dir=/tmp/b']);
+  const resolvedDirs = resolveAllowUploadDirsFlag(parsedDirs.flags);
+  assert.equal(resolvedDirs.length, 2, 'repeatable --allow-upload-dir flags must accumulate');
+
+  const tmpRoot = mkdtempSync(path.join(tmpdir(), 'floorp-upload-test-'));
+  const allowedDir = path.join(tmpRoot, 'allowed');
+  const outsideFile = path.join(tmpRoot, 'secret.txt');
+  const insideFile = path.join(allowedDir, 'report.txt');
+  const symlinkPath = path.join(allowedDir, 'escape-link.txt');
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(allowedDir, { recursive: true });
+  writeFileSync(outsideFile, 'secret', 'utf8');
+  writeFileSync(insideFile, 'hello-upload', 'utf8');
+  let symlinkCreated = false;
+  try {
+    symlinkSync(outsideFile, symlinkPath);
+    symlinkCreated = true;
+  } catch {
+    // Windows without Developer Mode may disallow file symlinks
+  }
+
+  try {
+    const html = `<!doctype html><html><head><title>Parity</title></head><body>
+      <button aria-label="Hover me">Hover me</button>
+      <button aria-label="Card A">Card A</button>
+      <button aria-label="Drop B">Drop B</button>
+      <input type="file" aria-label="Upload report">
+      <input type="text" aria-label="Notes">
+    </body></html>`;
+
+    // 1. Default runtime with empty allowedUploadDirs MUST deny page.upload
+    const defaultRuntime = new FloorpNativeRuntime({ seedDemo: false });
+    const defaultMcp = createMcpHandler(defaultRuntime);
+    const defaultTab = await defaultRuntime.invoke(METHODS.TABS_OPEN, { url: 'https://app.test/', html });
+    const defaultSnap = await defaultRuntime.invoke(METHODS.PAGE_SNAPSHOT, { tabId: defaultTab.tabId });
+    const defaultFileNode = defaultSnap.nodes.find(n => n.inputType === 'file');
+    assert.equal(defaultFileNode.role, 'button');
+
+    const deniedDefault = await defaultMcp({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'browser_upload', arguments: { tabId: defaultTab.tabId, ref: defaultFileNode.ref, files: [insideFile] } },
+    });
+    assert.equal(deniedDefault.result.isError, true, 'page.upload must be denied by default when allowedUploadDirs is empty');
+    assert.equal(JSON.parse(deniedDefault.result.content[0].text).code, ERROR_CODES.PERMISSION_DENIED);
+
+    // 2. Runtime with explicit allowedUploadDirs enforces containment, blocks traversal/UNC/symlinks/wrong-control, and allows staged file
+    const runtime = new FloorpNativeRuntime({
+      seedDemo: false,
+      policy: createCapabilityPolicy(ALL_CAPABILITIES, { allowedUploadDirs: [allowedDir] }),
+    });
+    const mcp = createMcpHandler(runtime);
+    const tab = await runtime.invoke(METHODS.TABS_OPEN, { url: 'https://app.test/parity', html, cookieStoreId: 'firefox-container-1' });
+    const snap = await runtime.invoke(METHODS.PAGE_SNAPSHOT, { tabId: tab.tabId });
+    const fileNode = snap.nodes.find(n => n.inputType === 'file');
+    const textNode = snap.nodes.find(n => n.label === 'Notes');
+    const cardA = snap.nodes.find(n => n.label === 'Card A');
+    const dropB = snap.nodes.find(n => n.label === 'Drop B');
+
+    // Screenshot MCP multimodal ImageContent (PNG & JPEG)
+    const pngCall = await mcp({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'browser_screenshot', arguments: { tabId: tab.tabId, format: 'png', rect: { x: 0, y: 0, width: 200, height: 100 } } },
+    });
+    assert.equal(pngCall.result.isError, undefined);
+    const imgBlock = pngCall.result.content.find(c => c.type === 'image');
+    const metaBlock = JSON.parse(pngCall.result.content.find(c => c.type === 'text').text);
+    assert.equal(imgBlock.mimeType, 'image/png');
+    const pngMagic = Buffer.from(imgBlock.data, 'base64').subarray(0, 4);
+    assert.deepEqual([...pngMagic], [0x89, 0x50, 0x4e, 0x47]);
+    assert.equal(metaBlock.format, 'png');
+    assert.equal(metaBlock.clipped, true);
+    assert.equal(metaBlock.cookieStoreId, 'firefox-container-1');
+
+    const jpegCall = await mcp({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'browser_screenshot', arguments: { tabId: tab.tabId, format: 'jpeg', quality: 75 } },
+    });
+    const jpegImg = jpegCall.result.content.find(c => c.type === 'image');
+    assert.equal(jpegImg.mimeType, 'image/jpeg');
+    const jpegMagic = Buffer.from(jpegImg.data, 'base64').subarray(0, 2);
+    assert.deepEqual([...jpegMagic], [0xff, 0xd8]);
+
+    // Pointer, hover, clickAt, doubleClick, and dragAndDrop (both ref & coordinate)
+    const hoverRes = await runtime.invoke(METHODS.PAGE_ACT, { tabId: tab.tabId, ref: cardA.ref, action: 'hover' });
+    assert.equal(hoverRes.action, 'hover');
+    const dblRes = await runtime.invoke(METHODS.PAGE_ACT, { tabId: tab.tabId, ref: cardA.ref, action: 'doubleClick' });
+    assert.equal(dblRes.action, 'doubleClick');
+    const clickAtRes = await runtime.invoke(METHODS.PAGE_ACT, { tabId: tab.tabId, action: 'clickAt', x: 140, y: 80, button: 0, clickCount: 1 });
+    assert.equal(clickAtRes.x, 140);
+    const dragRefRes = await runtime.invoke(METHODS.PAGE_ACT, { tabId: tab.tabId, action: 'dragAndDrop', ref: cardA.ref, targetRef: dropB.ref, steps: 6 });
+    assert.equal(dragRefRes.from.ref, cardA.ref);
+    assert.equal(dragRefRes.to.ref, dropB.ref);
+    const dragCoordRes = await runtime.invoke(METHODS.PAGE_ACT, { tabId: tab.tabId, action: 'dragAndDrop', fromX: 10, fromY: 20, toX: 200, toY: 160, steps: 4 });
+    assert.equal(dragCoordRes.to.x, 200);
+
+    // Upload security rejections
+    const deniedOutside = await mcp({
+      jsonrpc: '2.0',
+      id: 20,
+      method: 'tools/call',
+      params: { name: 'browser_upload', arguments: { tabId: tab.tabId, ref: fileNode.ref, files: [outsideFile] } },
+    });
+    assert.equal(deniedOutside.result.isError, true);
+    assert.equal(JSON.parse(deniedOutside.result.content[0].text).code, ERROR_CODES.PERMISSION_DENIED);
+
+    const deniedUnc = await mcp({
+      jsonrpc: '2.0',
+      id: 21,
+      method: 'tools/call',
+      params: { name: 'browser_upload', arguments: { tabId: tab.tabId, ref: fileNode.ref, files: ['\\\\server\\share\\x.txt'] } },
+    });
+    assert.equal(deniedUnc.result.isError, true);
+
+    if (symlinkCreated) {
+      const deniedSym = await mcp({
+        jsonrpc: '2.0',
+        id: 22,
+        method: 'tools/call',
+        params: { name: 'browser_upload', arguments: { tabId: tab.tabId, ref: fileNode.ref, files: [symlinkPath] } },
+      });
+      assert.equal(deniedSym.result.isError, true);
+    }
+
+    const wrongControl = await mcp({
+      jsonrpc: '2.0',
+      id: 23,
+      method: 'tools/call',
+      params: { name: 'browser_upload', arguments: { tabId: tab.tabId, ref: textNode.ref, files: [insideFile] } },
+    });
+    assert.equal(wrongControl.result.isError, true);
+
+    // Valid allowlisted upload succeeds
+    const okUpload = await mcp({
+      jsonrpc: '2.0',
+      id: 24,
+      method: 'tools/call',
+      params: { name: 'browser_upload', arguments: { tabId: tab.tabId, ref: fileNode.ref, files: [insideFile] } },
+    });
+    assert.equal(okUpload.result.isError, undefined);
+    const upParsed = JSON.parse(okUpload.result.content[0].text);
+    assert.equal(upParsed.ok, true);
+    assert.equal(upParsed.files[0].name, 'report.txt');
+    assert.equal(upParsed.files[0].size, 12);
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

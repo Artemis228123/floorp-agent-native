@@ -165,11 +165,11 @@ Across 3 permission-scoped `npm run benchmark` runs (Node.js v24.19.0, Windows x
 
 ## Security Boundaries & Trade-offs
 
-- **Least-privilege default:** `prefs.set`/`restore`, `addons.install`/`setEnabled`/`uninstall`, and `cookies.*` stay disabled unless `--allow-privileged` is explicitly passed. `addons.install` also denies all paths until `extensions.agentNative.allowedAddonDirs` is set (blocking UNC/SMB, traversal, and symlinks).
+- **Least-privilege default:** `prefs.set`/`restore`, `addons.install`/`setEnabled`/`uninstall`, and `cookies.*` stay disabled unless `--allow-privileged` is explicitly passed. `addons.install` and `page.upload` also deny all paths by default until `extensions.agentNative.allowedAddonDirs` / `--allow-upload-dir` (`extensions.agentNative.allowedUploadDirs`) is configured (blocking UNC/SMB, traversal, and symlinks at both host and Gecko chrome layers).
 - **Local transport controls:** The workbench enforces loopback `Host` + `Origin` checks, `frame-ancestors 'none'`, `nosniff`, and a per-boot `X-Agent-Token` on `/api/*`. Unix IPC sockets require `0o700` parent directories and `0o600` socket permissions; Windows Named Pipes do not use POSIX modes, so always set `FLOORP_AGENT_TOKEN` when binding a Named Pipe.
 - **HAR scope:** `webRequest.filterResponseData` captures textual response bodies up to `maxBodyBytesPerEntry` and disconnects on cap (skipping binary/3xx responses). Socket-level DNS/TLS timings and service-worker internals are outside its scope.
 
-## Protocol Reference (51 Methods Across 10 Namespaces)
+## Protocol Reference (53 Methods Across 10 Namespaces · 17 MCP Tools)
 
 <details>
 <summary>Expand full method list & default policy</summary>
@@ -178,7 +178,7 @@ Across 3 permission-scoped `npm run benchmark` runs (Node.js v24.19.0, Windows x
 | --- | --- | --- |
 | `system.*` (3) | `health`, `memoryStats`, `hibernateIdleTabs` | Enabled |
 | `tabs.*` (6) | `list`, `open`, `openBackgroundWindow`, `close`, `navigate`, `handoffHuman` | Enabled |
-| `page.*` (7) | `read`, `snapshot`, `peekSnapshot`, `diff`, `rawHtml`, `act`, `waitFor` | Enabled (passwords redacted) |
+| `page.*` (9) | `read`, `snapshot`, `peekSnapshot`, `diff`, `rawHtml`, `screenshot`, `act` (`click`, `doubleClick`, `hover`, `fill`, `select`, `check`, `uncheck`, `pressKey`, `scroll`, `clickAt`, `dragAndDrop`), `upload`, `waitFor` | Enabled (`upload` deny-by-default until `--allow-upload-dir`; passwords redacted) |
 | `containers.*` (3) | `list`, `create`, `remove` | Enabled |
 | `har.*` (4) | `configure`, `export`, `clear`, `stats` | Enabled |
 | `agent.*` (3) | `run`, `status`, `cancel` | Enabled |

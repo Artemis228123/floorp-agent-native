@@ -26,6 +26,17 @@
         ]
       },
       {
+        "name": "uploadFilesToTab",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "tabId", "type": "integer" },
+          { "name": "ref", "type": "string" },
+          { "name": "files", "type": "array", "items": { "type": "string" } },
+          { "name": "options", "type": "object", "additionalProperties": true, "optional": true }
+        ]
+      },
+      {
         "name": "getPref",
         "type": "function",
         "async": true,

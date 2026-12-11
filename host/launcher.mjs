@@ -357,19 +357,19 @@ function writeFileNoFollowAtomic(dirPath, filename, content, mode = 0o600) {
   }
 }
 
-function validateAllowedAddonDirsOption(dirs) {
+function validateAllowedDirsOption(dirs, label = 'allowedAddonDirs') {
   if (!Array.isArray(dirs)) return [];
   const out = [];
   for (const raw of dirs) {
     if (typeof raw !== 'string' || !raw.trim() || raw.includes('\0')) {
-      throw new Error('Each allowedAddonDirs entry must be a non-empty local path without null bytes');
+      throw new Error(`Each ${label} entry must be a non-empty local path without null bytes`);
     }
     if (/^(?:\\\\|\/\/)/.test(raw)) {
-      throw new Error('allowedAddonDirs must not contain UNC/network/device paths');
+      throw new Error(`${label} must not contain UNC/network/device paths`);
     }
     const segs = process.platform === 'win32' ? raw.split(/[\\/]/) : raw.split('/');
     if (segs.includes('..')) {
-      throw new Error('allowedAddonDirs entries must not contain parent-directory traversal ("..")');
+      throw new Error(`${label} entries must not contain parent-directory traversal ("..")`);
     }
     out.push(path.resolve(raw));
   }
@@ -519,7 +519,8 @@ export async function launchGeckoBrowser(options = {}) {
   const headless = options.headless !== false;
   const allowPrivileged = options.allowPrivileged === true;
   const routinesFile = options.routinesFile ? path.resolve(String(options.routinesFile)) : null;
-  const allowedAddonDirs = validateAllowedAddonDirsOption(options.allowedAddonDirs);
+  const allowedAddonDirs = validateAllowedDirsOption(options.allowedAddonDirs, 'allowedAddonDirs');
+  const allowedUploadDirs = validateAllowedDirsOption(options.allowedUploadDirs, 'allowedUploadDirs');
 
   // Pre-launch zero-credential occupied-endpoint check: NEVER transmit authToken to an existing server!
   if (await probeEndpointOccupied(endpoint, 300)) {
@@ -568,13 +569,14 @@ export async function launchGeckoBrowser(options = {}) {
     ensureRealDirectoryNoSymlink(extDir, 'Profile extensions directory');
     writeFileNoFollowAtomic(extDir, 'agent-native@floorp.local.xpi', buildXpiBuffer(addonDir), 0o600);
 
-    // Write directHostConfig (NO authToken on disk; allowedAddonDirs encoded as JSON array!)
+    // Write directHostConfig (NO authToken on disk; allowedAddonDirs & allowedUploadDirs encoded as JSON arrays!)
     const directConfig = {
       nodePath: process.execPath,
       cliPath,
       session,
       allowPrivileged,
       ...(routinesFile ? { routinesFile } : {}),
+      ...(allowedUploadDirs.length > 0 ? { allowedUploadDirs } : {}),
     };
 
     const userJsLines = [
@@ -595,8 +597,9 @@ export async function launchGeckoBrowser(options = {}) {
       'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);',
       'user_pref("dom.disable_open_during_load", false);',
       `user_pref("extensions.agentNative.directHostConfig", ${JSON.stringify(JSON.stringify(directConfig))});`,
-      // Always write effective JSON array (including "[]") so reused profiles revoke previously authorized roots!
+      // Always write effective JSON arrays (including "[]") so reused profiles revoke previously authorized roots!
       `user_pref("extensions.agentNative.allowedAddonDirs", ${JSON.stringify(JSON.stringify(allowedAddonDirs))});`,
+      `user_pref("extensions.agentNative.allowedUploadDirs", ${JSON.stringify(JSON.stringify(allowedUploadDirs))});`,
     ];
     writeFileNoFollowAtomic(profileDir, 'user.js', `${userJsLines.join('\n')}\n`, 0o600);
 

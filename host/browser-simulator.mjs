@@ -4,7 +4,7 @@
  * monotonic preference snapshot IDs, non-mutating peek/list endpoints, and UNC/allowlist path validation.
  */
 
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { BoundedHarRingBuffer } from '../har-buffer/ring-buffer.mjs';
 import {
@@ -19,6 +19,10 @@ import {
   createResponse,
   ERROR_CODES,
   MAX_RAW_HTML_BYTES,
+  MAX_SCREENSHOT_BYTES,
+  MAX_UPLOAD_FILE_BYTES,
+  MAX_UPLOAD_FILES,
+  MAX_UPLOAD_TOTAL_BYTES,
   METHODS,
   PROTOCOL_VERSION,
   validateIncomingRequest,
@@ -60,6 +64,93 @@ const DEFAULT_DEMO_HTML = `<!doctype html>
   <footer>Copyright Example Corp — legal privacy terms telemetry cookies</footer>
 </body>
 </html>`;
+
+const SIM_PNG_1X1_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const SIM_JPEG_1X1_BASE64 = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+
+function validateUploadFiles(files, allowedUploadDirs = []) {
+  if (!Array.isArray(allowedUploadDirs) || allowedUploadDirs.length === 0) {
+    const err = new Error('File upload blocked: configure allowedUploadDirs (--allow-upload-dir) before using page.upload');
+    err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+    throw err;
+  }
+  if (!Array.isArray(files) || files.length === 0) {
+    const err = new Error('page.upload requires a non-empty array of local file paths');
+    err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+    throw err;
+  }
+  if (files.length > MAX_UPLOAD_FILES) {
+    const err = new Error(`page.upload supports at most ${MAX_UPLOAD_FILES} files per call`);
+    err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+    throw err;
+  }
+  const canonicalRoots = allowedUploadDirs.map((root) => {
+    const r = path.resolve(String(root));
+    try { return existsSync(r) ? realpathSync(r) : r; } catch { return r; }
+  });
+  const validated = [];
+  let totalBytes = 0;
+  for (const filePath of files) {
+    if (typeof filePath !== 'string' || filePath.trim() === '' || filePath.includes('\0')) {
+      const err = new Error('Upload filePath must be a non-empty local path without null bytes');
+      err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+      throw err;
+    }
+    if (/^(?:\\\\|\/\/)/.test(filePath)) {
+      const err = new Error('Upload filePath must be a local filesystem path (UNC/network/device paths are forbidden)');
+      err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+      throw err;
+    }
+    const isAbs = process.platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(filePath) : filePath.startsWith('/');
+    if (!isAbs) {
+      const err = new Error('Upload filePath must be an absolute local path');
+      err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+      throw err;
+    }
+    const segments = process.platform === 'win32' ? filePath.split(/[\\/]/) : filePath.split('/');
+    if (segments.includes('..')) {
+      const err = new Error('Upload filePath must not contain parent-directory traversal ("..")');
+      err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+      throw err;
+    }
+    const resolved = path.resolve(filePath);
+    if (!existsSync(resolved)) {
+      const err = new Error(`Upload filePath does not exist: ${filePath}`);
+      err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+      throw err;
+    }
+    if (lstatSync(resolved).isSymbolicLink()) {
+      const err = new Error('Upload filePath must not be a symbolic link');
+      err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+      throw err;
+    }
+    const canonicalTarget = realpathSync(resolved);
+    if (!isPathWithinRoots(canonicalTarget, canonicalRoots)) {
+      const err = new Error('Upload filePath is outside operator-configured allowedUploadDirs');
+      err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+      throw err;
+    }
+    const st = statSync(canonicalTarget);
+    if (!st.isFile()) {
+      const err = new Error('Upload filePath must reference a regular file');
+      err.rpcCode = ERROR_CODES.PERMISSION_DENIED;
+      throw err;
+    }
+    if (st.size > MAX_UPLOAD_FILE_BYTES) {
+      const err = new Error(`Upload file "${path.basename(canonicalTarget)}" (${st.size}B) exceeds max file size (${MAX_UPLOAD_FILE_BYTES}B)`);
+      err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+      throw err;
+    }
+    totalBytes += st.size;
+    if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+      const err = new Error(`Total upload size (${totalBytes}B) exceeds ceiling (${MAX_UPLOAD_TOTAL_BYTES}B)`);
+      err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+      throw err;
+    }
+    validated.push({ name: path.basename(canonicalTarget), size: st.size, type: 'application/octet-stream' });
+  }
+  return validated;
+}
 
 function validateAddonPath(filePath, temporary, allowedAddonDirs = []) {
   if (typeof filePath !== 'string' || filePath.trim() === '' || filePath.includes('\0')) {
@@ -612,6 +703,99 @@ export class FloorpNativeRuntime {
         };
       }
 
+      case METHODS.PAGE_SCREENSHOT: {
+        const tab = this.#getTab(params.tabId);
+        if (tab.discarded) {
+          throw new Error(`Tab ${tab.tabId} is discarded/hibernated; wake or navigate before screenshot`);
+        }
+        tab.lastActivityMs = Date.now();
+        const format = params.format === undefined ? 'jpeg' : String(params.format).toLowerCase();
+        if (format !== 'jpeg' && format !== 'png') {
+          const err = new TypeError(`Unsupported screenshot format "${format}" (expected "jpeg" or "png")`);
+          err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+          throw err;
+        }
+        const quality = clampFiniteInt(params.quality, 80, 10, 100, 'quality');
+        const maxBytes = clampFiniteInt(params.maxBytes, MAX_SCREENSHOT_BYTES, 16 * 1024, 820 * 1024, 'maxBytes');
+        const rawScale = params.scale === undefined ? 1 : Number(params.scale);
+        if (!Number.isFinite(rawScale) || typeof params.scale === 'boolean' || params.scale === null || params.scale === '') {
+          const err = new TypeError('Invalid finite float for scale');
+          err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+          throw err;
+        }
+        const scale = Math.min(2.0, Math.max(0.25, rawScale));
+        if (params.rect !== undefined) {
+          if (!params.rect || typeof params.rect !== 'object' || Array.isArray(params.rect)) {
+            const err = new TypeError('Screenshot rect must be an object { x, y, width, height }');
+            err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+            throw err;
+          }
+          clampFiniteInt(params.rect.x, 0, 0, 32_000, 'rect.x');
+          clampFiniteInt(params.rect.y, 0, 0, 32_000, 'rect.y');
+          clampFiniteInt(params.rect.width, 0, 1, 8192, 'rect.width');
+          clampFiniteInt(params.rect.height, 0, 1, 8192, 'rect.height');
+        }
+        const data = format === 'png' ? SIM_PNG_1X1_BASE64 : SIM_JPEG_1X1_BASE64;
+        const rawBytes = Buffer.from(data, 'base64').byteLength;
+        if (data.length > maxBytes) {
+          const err = new Error(`Captured screenshot exceeds transport budget (${maxBytes}B)`);
+          err.rpcCode = ERROR_CODES.MESSAGE_TOO_LARGE;
+          throw err;
+        }
+        return {
+          mode: 'screenshot',
+          tabId: tab.tabId,
+          url: tab.url,
+          title: tab.lastSnapshot?.title ?? '',
+          cookieStoreId: tab.cookieStoreId,
+          format,
+          mimeType: format === 'png' ? 'image/png' : 'image/jpeg',
+          encoding: 'base64',
+          data,
+          bytes: rawBytes,
+          base64Bytes: data.length,
+          width: 1,
+          height: 1,
+          scale,
+          ...(format === 'jpeg' ? { quality } : {}),
+          fullPage: Boolean(params.fullPage),
+          clipped: Boolean(params.rect || params.fullPage),
+          downscaled: false,
+        };
+      }
+
+      case METHODS.PAGE_UPLOAD: {
+        const tab = this.#getTab(params.tabId);
+        tab.lastActivityMs = Date.now();
+        const validatedFiles = validateUploadFiles(params.files, this.#policy.getAllowedUploadDirs());
+        const resolved = tab.refs.resolve(params.ref, params.expectedVersion);
+        if (!resolved.ok) {
+          const err = new Error(resolved.reason);
+          err.rpcCode = ERROR_CODES.STALE_REF;
+          throw err;
+        }
+        const node = resolved.target;
+        if (node.tag !== 'input' || String(node.inputType ?? '').toLowerCase() !== 'file') {
+          const err = new Error(`page.upload requires an <input type="file"> control, not <${node.tag}>`);
+          err.rpcCode = ERROR_CODES.INVALID_PARAMS;
+          throw err;
+        }
+        if (node.disabled) {
+          const err = new Error(`Element ${node.ref} is disabled`);
+          err.rpcCode = ERROR_CODES.ELEMENT_NOT_ACTIONABLE;
+          throw err;
+        }
+        node.uploadedFiles = validatedFiles;
+        return {
+          ok: true,
+          tabId: tab.tabId,
+          cookieStoreId: tab.cookieStoreId,
+          ref: node.ref,
+          action: 'upload',
+          files: validatedFiles,
+        };
+      }
+
       case METHODS.PAGE_ACT: {
         const tab = this.#getTab(params.tabId);
         tab.lastActivityMs = Date.now();
@@ -621,6 +805,49 @@ export class FloorpNativeRuntime {
           tab.scrollY = Math.max(0, tab.scrollY + delta);
           this.#routineEngine.observeAction({ kind: 'act', action: 'scroll', deltaY: delta, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, url: tab.url });
           return { ok: true, tabId: tab.tabId, action: 'scroll', scrollY: tab.scrollY };
+        }
+        if (action === 'clickAt') {
+          const cx = clampFiniteInt(params.x, NaN, -20_000, 20_000, 'x');
+          const cy = clampFiniteInt(params.y, NaN, -20_000, 20_000, 'y');
+          const button = clampFiniteInt(params.button, 0, 0, 2, 'button');
+          const clickCount = clampFiniteInt(params.clickCount, 1, 1, 2, 'clickCount');
+          return { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, action: 'clickAt', x: cx, y: cy, button, clickCount, targetTag: 'canvas' };
+        }
+        if (action === 'hover' && !params.ref) {
+          const cx = clampFiniteInt(params.x, NaN, -20_000, 20_000, 'x');
+          const cy = clampFiniteInt(params.y, NaN, -20_000, 20_000, 'y');
+          return { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, action: 'hover', x: cx, y: cy, targetTag: 'div' };
+        }
+        if (action === 'dragAndDrop') {
+          const steps = clampFiniteInt(params.steps, 5, 1, 30, 'steps');
+          if (params.ref || params.targetRef) {
+            const src = tab.refs.resolve(params.ref, params.expectedVersion);
+            if (!src.ok) { const err = new Error(src.reason); err.rpcCode = ERROR_CODES.STALE_REF; throw err; }
+            const dst = tab.refs.resolve(params.targetRef, params.expectedVersion);
+            if (!dst.ok) { const err = new Error(dst.reason); err.rpcCode = ERROR_CODES.STALE_REF; throw err; }
+            return {
+              ok: true,
+              tabId: tab.tabId,
+              cookieStoreId: tab.cookieStoreId,
+              action: 'dragAndDrop',
+              from: { x: 10, y: 10, ref: src.target.ref },
+              to: { x: 120, y: 120, ref: dst.target.ref },
+              steps,
+            };
+          }
+          const fx = clampFiniteInt(params.fromX, NaN, -20_000, 20_000, 'fromX');
+          const fy = clampFiniteInt(params.fromY, NaN, -20_000, 20_000, 'fromY');
+          const tx = clampFiniteInt(params.toX, NaN, -20_000, 20_000, 'toX');
+          const ty = clampFiniteInt(params.toY, NaN, -20_000, 20_000, 'toY');
+          return {
+            ok: true,
+            tabId: tab.tabId,
+            cookieStoreId: tab.cookieStoreId,
+            action: 'dragAndDrop',
+            from: { x: fx, y: fy },
+            to: { x: tx, y: ty },
+            steps,
+          };
         }
         const resolved = tab.refs.resolve(params.ref, params.expectedVersion);
         if (!resolved.ok) {
@@ -707,6 +934,13 @@ export class FloorpNativeRuntime {
         }
         if (action === 'click') {
           observeAct();
+          return { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, ref: node.ref, action, label: node.label };
+        }
+        if (action === 'doubleClick') {
+          observeAct();
+          return { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, ref: node.ref, action, label: node.label };
+        }
+        if (action === 'hover') {
           return { ok: true, tabId: tab.tabId, cookieStoreId: tab.cookieStoreId, ref: node.ref, action, label: node.label };
         }
         throw new Error(`Unsupported page.act action: ${action}`);

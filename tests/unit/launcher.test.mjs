@@ -1167,3 +1167,133 @@ test('addon/background.js page.waitFor follows cross-document navigations, handl
   assert.equal(mockBrowser.tabs.onRemoved.size(), baselineRemoved);
   assert.equal(mockBrowser.tabs.onUpdated.size(), baselineUpdated);
 });
+
+test('addon/background.js page.screenshot parses PNG/JPEG dimensions, downscales adaptively under maxBytes, and supports fullPage metrics', async () => {
+  const makeEvent = () => {
+    const set = new Set();
+    return {
+      addListener(fn) { set.add(fn); },
+      removeListener(fn) { set.delete(fn); },
+      emit(...args) { for (const fn of [...set]) fn(...args); },
+    };
+  };
+
+  // Build valid minimal PNG header claiming 640x480
+  const pngBuf = Buffer.alloc(32);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngBuf, 0);
+  pngBuf.writeUInt32BE(13, 8);
+  pngBuf.write('IHDR', 12, 'ascii');
+  pngBuf.writeUInt32BE(640, 16);
+  pngBuf.writeUInt32BE(480, 20);
+  const validPngB64 = pngBuf.toString('base64');
+
+  // Build valid minimal JPEG with SOF0 claiming 320x200
+  const jpegBuf = Buffer.from([
+    0xff, 0xd8, // SOI
+    0xff, 0xc0, // SOF0
+    0x00, 0x0b, // length = 11
+    0x08, // precision
+    0x00, 0xc8, // height = 200
+    0x01, 0x40, // width = 320
+    0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9, // EOI
+  ]);
+  const validJpegB64 = jpegBuf.toString('base64');
+
+  const captureCalls = [];
+  let oversizedOnFirst = false;
+
+  const mockBrowser = {
+    webRequest: {
+      onBeforeRequest: makeEvent(),
+      onBeforeSendHeaders: makeEvent(),
+      onBeforeRedirect: makeEvent(),
+      onHeadersReceived: makeEvent(),
+      onCompleted: makeEvent(),
+      onErrorOccurred: makeEvent(),
+    },
+    tabs: {
+      onRemoved: makeEvent(),
+      onUpdated: makeEvent(),
+      async get(id) {
+        if (id === 99) return { id: 99, discarded: true, url: 'https://hibernated.test/', title: 'Hibernated', cookieStoreId: 'firefox-default' };
+        return { id, discarded: false, url: 'https://app.example/dash', title: 'Dash', cookieStoreId: 'firefox-container-3' };
+      },
+      async captureTab(tabId, opts) {
+        captureCalls.push({ tabId, opts });
+        if (oversizedOnFirst && captureCalls.length === 1) {
+          // Oversized base64 string exceeding 16 KiB test maxBytes
+          return `data:image/png;base64,${'A'.repeat(24_000)}`;
+        }
+        return opts.format === 'png'
+          ? `data:image/png;base64,${validPngB64}`
+          : `data:image/jpeg;base64,${validJpegB64}`;
+      },
+    },
+    webNavigation: {
+      onBeforeNavigate: makeEvent(),
+      onCommitted: makeEvent(),
+      onDOMContentLoaded: makeEvent(),
+      onCompleted: makeEvent(),
+      onErrorOccurred: makeEvent(),
+    },
+    runtime: {
+      onMessage: makeEvent(),
+      connectNative() { throw new Error('offline unit mock'); },
+    },
+    agentNative: {
+      registerActors() { return new Promise(() => {}); },
+      async hasDirectHostConfig() { return false; },
+      async queryTabActor(_tabId, msg) {
+        if (msg === 'AgentNative:ViewportMetrics') {
+          return { innerWidth: 1280, innerHeight: 720, scrollWidth: 1280, scrollHeight: 2400 };
+        }
+        return {};
+      },
+    },
+  };
+
+  const bgCode = readFileSync(path.join(ROOT, 'addon', 'background.js'), 'utf8');
+  const sandbox = {
+    browser: mockBrowser,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    TextEncoder,
+    TextDecoder,
+    URL,
+    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; },
+    clearTimeout,
+    console: { log() {}, error() {}, warn() {} },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(`${bgCode}\nthis.__handleRpc = handleRpc;`, sandbox);
+
+  // 1. PNG viewport capture parses exact 640x480 IHDR dimensions
+  const rPng = await sandbox.__handleRpc({ id: 1, method: 'page.screenshot', params: { tabId: 4, format: 'png' } });
+  assert.equal(rPng.error, undefined);
+  assert.equal(rPng.result.width, 640);
+  assert.equal(rPng.result.height, 480);
+  assert.equal(rPng.result.cookieStoreId, 'firefox-container-3');
+  assert.equal(rPng.result.downscaled, false);
+
+  // 2. fullPage: true queries ViewportMetrics and passes bounded rect; JPEG parses 320x200 SOF0 dimensions
+  captureCalls.length = 0;
+  const rFull = await sandbox.__handleRpc({ id: 2, method: 'page.screenshot', params: { tabId: 4, format: 'jpeg', fullPage: true } });
+  assert.equal(rFull.error, undefined);
+  assert.equal(rFull.result.width, 320);
+  assert.equal(rFull.result.height, 200);
+  assert.equal(rFull.result.fullPage, true);
+  assert.deepEqual({ ...captureCalls[0].opts.rect }, { x: 0, y: 0, width: 1280, height: 2400 });
+
+  // 3. Oversized capture automatically steps down and flags downscaled: true
+  captureCalls.length = 0;
+  oversizedOnFirst = true;
+  const rDown = await sandbox.__handleRpc({ id: 3, method: 'page.screenshot', params: { tabId: 4, format: 'png', maxBytes: 16384 } });
+  assert.equal(rDown.error, undefined);
+  assert.equal(rDown.result.downscaled, true);
+  assert.equal(captureCalls.length, 2);
+
+  // 4. Discarded tab fails clearly
+  const rDiscarded = await sandbox.__handleRpc({ id: 4, method: 'page.screenshot', params: { tabId: 99 } });
+  assert.ok(rDiscarded.error);
+  assert.match(rDiscarded.error.message, /discarded\/hibernated/i);
+});

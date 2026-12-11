@@ -133,7 +133,7 @@ function inferRole(tag, attrs) {
     const type = (attrs.type ?? 'text').toLowerCase();
     if (type === 'checkbox') return 'checkbox';
     if (type === 'radio') return 'radio';
-    if (type === 'submit' || type === 'button' || type === 'reset') return 'button';
+    if (type === 'submit' || type === 'button' || type === 'reset' || type === 'file') return 'button';
     if (type === 'search') return 'searchbox';
     if (type === 'range') return 'slider';
     return 'textbox';

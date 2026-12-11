@@ -31,6 +31,192 @@ const ACTION_ERROR_CODES = {
   INVALID_ACTION: -32602,
 };
 
+function decodeBase64PrefixBytes(base64Str, maxBytes = 65536) {
+  if (typeof atob !== 'function' || !base64Str) return new Uint8Array(0);
+  const maxChars = Math.min(base64Str.length, Math.ceil(maxBytes / 3) * 4);
+  const aligned = maxChars - (maxChars % 4);
+  if (aligned <= 0) return new Uint8Array(0);
+  try {
+    const bin = atob(base64Str.slice(0, aligned));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return new Uint8Array(0);
+  }
+}
+
+function parseImageDimensionsFromBase64(base64Str, format) {
+  const bytes = decodeBase64PrefixBytes(base64Str, 65536);
+  if (format === 'png') {
+    if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      const width = ((bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19]) >>> 0;
+      const height = ((bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23]) >>> 0;
+      return { width, height };
+    }
+    return { width: null, height: null };
+  }
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < bytes.length) {
+      if (bytes[i] !== 0xff) { i++; continue; }
+      while (i < bytes.length && bytes[i] === 0xff) i++;
+      if (i >= bytes.length) break;
+      const marker = bytes[i++];
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (i + 2 > bytes.length) break;
+      const segLen = (bytes[i] << 8) | bytes[i + 1];
+      if (segLen < 2 || i + segLen > bytes.length) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3)
+        || (marker >= 0xc5 && marker <= 0xc7)
+        || (marker >= 0xc9 && marker <= 0xcb)
+        || (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        const height = (bytes[i + 3] << 8) | bytes[i + 4];
+        const width = (bytes[i + 5] << 8) | bytes[i + 6];
+        return { width, height };
+      }
+      i += segLen;
+    }
+  }
+  return { width: null, height: null };
+}
+
+function parseFiniteFloat(val, fallback, min, max, name) {
+  if (val === undefined) return fallback;
+  if (val === null || val === '' || typeof val === 'boolean') {
+    throw new RangeError(`Expected finite number for ${name}`);
+  }
+  const n = Number(val);
+  if (!Number.isFinite(n)) {
+    throw new RangeError(`Expected finite number for ${name}, got ${String(val)}`);
+  }
+  return Math.min(max, Math.max(min, n));
+}
+
+async function captureBoundedTabScreenshot(params = {}) {
+  const tabMeta = await browser.tabs.get(params.tabId);
+  if (!tabMeta) throw new Error(`Tab ${params.tabId} not found`);
+  if (tabMeta.discarded) {
+    throw new Error(`Tab ${params.tabId} is discarded/hibernated; navigate or wake it before taking a screenshot`);
+  }
+  if (typeof browser.tabs.captureTab !== 'function') {
+    throw new Error('browser.tabs.captureTab is unavailable in this Gecko runtime');
+  }
+  const rawFormat = params.format === undefined ? 'jpeg' : String(params.format).toLowerCase();
+  if (rawFormat !== 'jpeg' && rawFormat !== 'png') {
+    throw new RangeError(`Unsupported screenshot format "${rawFormat}" (expected "jpeg" or "png")`);
+  }
+  const requestedQuality = clampInt(params.quality, 80, 10, 100);
+  const requestedScale = parseFiniteFloat(params.scale, 1, 0.25, 2.0, 'scale');
+  const maxBytes = clampInt(params.maxBytes, 780 * 1024, 16 * 1024, 820 * 1024);
+  const fullPage = Boolean(params.fullPage);
+  const allowFormatFallback = params.allowFormatFallback !== false;
+
+  let rect = null;
+  if (params.rect !== undefined) {
+    if (!params.rect || typeof params.rect !== 'object' || Array.isArray(params.rect)) {
+      throw new RangeError('Screenshot rect must be an object { x, y, width, height }');
+    }
+    rect = {
+      x: clampInt(params.rect.x, 0, 0, 32_000),
+      y: clampInt(params.rect.y, 0, 0, 32_000),
+      width: clampInt(params.rect.width, 0, 1, 8192),
+      height: clampInt(params.rect.height, 0, 1, 8192),
+    };
+  } else if (fullPage) {
+    const metrics = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:ViewportMetrics', {}).catch(() => null);
+    if (metrics && metrics.scrollWidth > 0 && metrics.scrollHeight > 0) {
+      rect = {
+        x: 0,
+        y: 0,
+        width: Math.min(4096, Math.max(1, metrics.scrollWidth)),
+        height: Math.min(8192, Math.max(1, metrics.scrollHeight)),
+      };
+    }
+  }
+
+  const attempts = [];
+  if (rawFormat === 'jpeg') {
+    attempts.push(
+      { format: 'jpeg', quality: requestedQuality, scale: requestedScale },
+      { format: 'jpeg', quality: Math.min(requestedQuality, 65), scale: Math.min(requestedScale, 0.8) },
+      { format: 'jpeg', quality: Math.min(requestedQuality, 50), scale: Math.min(requestedScale, 0.6) },
+      { format: 'jpeg', quality: Math.min(requestedQuality, 35), scale: Math.min(requestedScale, 0.4) },
+    );
+  } else {
+    attempts.push(
+      { format: 'png', quality: undefined, scale: requestedScale },
+      { format: 'png', quality: undefined, scale: Math.min(requestedScale, 0.7) },
+      { format: 'png', quality: undefined, scale: Math.min(requestedScale, 0.45) },
+    );
+    if (allowFormatFallback) {
+      attempts.push(
+        { format: 'jpeg', quality: 75, scale: Math.min(requestedScale, 0.75) },
+        { format: 'jpeg', quality: 50, scale: Math.min(requestedScale, 0.5) },
+      );
+    }
+  }
+
+  let best = null;
+  for (let i = 0; i < attempts.length; i++) {
+    const step = attempts[i];
+    const captureOpts = {
+      format: step.format,
+      ...(step.format === 'jpeg' ? { quality: step.quality } : {}),
+      ...(step.scale !== 1 ? { scale: step.scale } : {}),
+      ...(rect ? { rect } : {}),
+    };
+    const dataUrl = await browser.tabs.captureTab(params.tabId, captureOpts);
+    const match = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl ?? ''));
+    if (!match) {
+      throw new Error('browser.tabs.captureTab returned an unexpected data URL');
+    }
+    const mimeType = match[1];
+    const b64 = match[2];
+    const base64Bytes = b64.length;
+    const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+    const rawBytes = Math.max(0, Math.floor((base64Bytes * 3) / 4) - pad);
+    best = {
+      format: mimeType === 'image/png' ? 'png' : 'jpeg',
+      mimeType,
+      data: b64,
+      bytes: rawBytes,
+      base64Bytes,
+      scale: step.scale,
+      quality: step.format === 'jpeg' ? step.quality : null,
+      downscaled: i > 0,
+    };
+    if (base64Bytes <= maxBytes) break;
+  }
+
+  if (!best || best.base64Bytes > maxBytes) {
+    throw new Error(`Captured screenshot (${best?.base64Bytes ?? 0}B base64) exceeds transport budget (${maxBytes}B); pass a smaller rect or scale.`);
+  }
+  const dims = parseImageDimensionsFromBase64(best.data, best.format);
+  return {
+    mode: 'screenshot',
+    tabId: params.tabId,
+    url: tabMeta.url ?? '',
+    title: tabMeta.title ?? '',
+    ...(tabMeta.cookieStoreId ? { cookieStoreId: tabMeta.cookieStoreId } : {}),
+    format: best.format,
+    mimeType: best.mimeType,
+    encoding: 'base64',
+    data: best.data,
+    bytes: best.bytes,
+    base64Bytes: best.base64Bytes,
+    width: dims.width,
+    height: dims.height,
+    scale: best.scale,
+    ...(best.quality !== null ? { quality: best.quality } : {}),
+    fullPage,
+    clipped: Boolean(rect),
+    downscaled: best.downscaled,
+  };
+}
+
 function clampInt(val, fallback, min, max) {
   if (val === undefined) return fallback;
   if (val === null || val === '' || typeof val === 'boolean') {
@@ -860,6 +1046,11 @@ async function handleRpc(req) {
         tabLastActivity.set(params.tabId, Date.now());
         result = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:RawHtml', params);
         break;
+      case 'page.screenshot': {
+        tabLastActivity.set(params.tabId, Date.now());
+        result = await captureBoundedTabScreenshot(params);
+        break;
+      }
       case 'page.act': {
         tabLastActivity.set(params.tabId, Date.now());
         const [tabMeta, actRes] = await Promise.all([
@@ -871,6 +1062,23 @@ async function handleRpc(req) {
           return { jsonrpc: '2.0', id, error: { code, message: actRes.error ?? 'Action failed', data: { code: actRes.code } } };
         }
         result = { ...actRes, ...(tabMeta?.cookieStoreId ? { cookieStoreId: tabMeta.cookieStoreId } : {}) };
+        break;
+      }
+      case 'page.upload': {
+        tabLastActivity.set(params.tabId, Date.now());
+        const [tabMeta, upRes] = await Promise.all([
+          browser.tabs.get(params.tabId).catch(() => null),
+          browser.agentNative.uploadFilesToTab(params.tabId, params.ref, params.files, {
+            ...(params.expectedVersion !== undefined ? { expectedVersion: params.expectedVersion } : {}),
+            ...(params.expectedOrigin ? { expectedOrigin: params.expectedOrigin } : {}),
+            ...(params.expectedUrl ? { expectedUrl: params.expectedUrl } : {}),
+          }),
+        ]);
+        if (upRes && upRes.ok === false) {
+          const code = ACTION_ERROR_CODES[upRes.code] ?? -32603;
+          return { jsonrpc: '2.0', id, error: { code, message: upRes.error ?? 'Upload failed', data: { code: upRes.code } } };
+        }
+        result = { ...upRes, ...(tabMeta?.cookieStoreId ? { cookieStoreId: tabMeta.cookieStoreId } : {}) };
         break;
       }
       case 'page.waitFor': {

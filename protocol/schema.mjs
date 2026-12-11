@@ -8,6 +8,10 @@ export const MAX_NATIVE_MESSAGE_BYTES = 1024 * 1024; // Firefox Native Messaging
 export const MAX_NATIVE_REPLY_BYTES = 850 * 1024; // Safe ceiling below 1 MiB for serialized replies/HAR pages
 export const MAX_IPC_LINE_BYTES = 2 * 1024 * 1024;
 export const MAX_RAW_HTML_BYTES = 128 * 1024; // Hard cap even when caller explicitly requests raw HTML
+export const MAX_SCREENSHOT_BYTES = 780 * 1024; // Hard cap below MAX_NATIVE_REPLY_BYTES for base64 image payloads
+export const MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB per uploaded file
+export const MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024; // 20 MiB total per upload call
+export const MAX_UPLOAD_FILES = 10;
 
 export const METHODS = Object.freeze({
   // System & Lifecycle
@@ -29,7 +33,9 @@ export const METHODS = Object.freeze({
   PAGE_PEEK_SNAPSHOT: 'page.peekSnapshot',
   PAGE_DIFF: 'page.diff',
   PAGE_RAW_HTML: 'page.rawHtml',
+  PAGE_SCREENSHOT: 'page.screenshot',
   PAGE_ACT: 'page.act',
+  PAGE_UPLOAD: 'page.upload',
   PAGE_WAIT_FOR: 'page.waitFor',
 
   // Native Firefox/Floorp State (zero DevTools / zero CDP)

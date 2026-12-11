@@ -42,6 +42,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const UI_DIR = path.join(REPO_ROOT, 'ui');
 
 const BOOLEAN_FLAGS = new Set(['json', 'no-open', 'allow-privileged', 'headless', 'help', 'auto-launch']);
+const REPEATABLE_FLAGS = new Set(['allow-upload-dir']);
 
 export function parseArgs(argv) {
   const args = argv.slice(2);
@@ -52,6 +53,14 @@ export function parseArgs(argv) {
   }
   const positionals = [];
   const flags = Object.create(null);
+  const assignFlag = (key, val) => {
+    if (REPEATABLE_FLAGS.has(key)) {
+      if (!Array.isArray(flags[key])) flags[key] = [];
+      flags[key].push(val);
+    } else {
+      flags[key] = val;
+    }
+  };
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
     if (a.startsWith('--')) {
@@ -65,7 +74,7 @@ export function parseArgs(argv) {
           else if (low === 'false' || low === '0') flags[key] = false;
           else throw new Error(`Invalid boolean value for --${key}: "${val}" (expected true/false/1/0)`);
         } else {
-          flags[key] = val;
+          assignFlag(key, val);
         }
         continue;
       }
@@ -76,10 +85,10 @@ export function parseArgs(argv) {
       }
       const next = args[i + 1];
       if (next !== undefined && !next.startsWith('--')) {
-        flags[key] = next;
+        assignFlag(key, next);
         i++;
       } else {
-        flags[key] = true;
+        assignFlag(key, true);
       }
     } else {
       positionals.push(a);
@@ -191,6 +200,20 @@ export function resolveRoutinesFileFlag(flags) {
   return flags['routines-file'].trim();
 }
 
+export function resolveAllowUploadDirsFlag(flags) {
+  const raw = flags['allow-upload-dir'];
+  if (raw === undefined) return [];
+  const list = Array.isArray(raw) ? raw : [raw];
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new Error('--allow-upload-dir requires a non-empty local directory path');
+    }
+    out.push(path.resolve(item.trim()));
+  }
+  return out;
+}
+
 function computeRpcTimeoutMs(msg) {
   const requested = Number(msg?.params?.timeoutMs ?? 0);
   const waitMs = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 120_000) : 0;
@@ -242,6 +265,7 @@ export function createAutoLaunchRuntimeProxy(options = {}, launchFn = launchGeck
       headless: options.headless !== false,
       session,
       allowPrivileged: Boolean(options.allowPrivileged),
+      allowedUploadDirs: Array.isArray(options.allowedUploadDirs) ? options.allowedUploadDirs : [],
       authToken: sessionToken,
       routinesFile: options.routinesFile,
     }));
@@ -661,7 +685,11 @@ async function main() {
   const { cmd, positionals, flags } = parseArgs(process.argv);
   const authToken = resolveAuthToken(flags);
   const routinesFile = resolveRoutinesFileFlag(flags);
-  const policy = createCapabilityPolicy(flags['allow-privileged'] === true ? ALL_CAPABILITIES : SAFE_DEFAULT_CAPABILITIES);
+  const allowedUploadDirs = resolveAllowUploadDirsFlag(flags);
+  const policy = createCapabilityPolicy(
+    flags['allow-privileged'] === true ? ALL_CAPABILITIES : SAFE_DEFAULT_CAPABILITIES,
+    { allowedUploadDirs },
+  );
 
   if (cmd === 'serve') {
     const runtime = flags.connect
@@ -711,6 +739,7 @@ async function main() {
           headless: flags.headless !== false,
           session: typeof flags.session === 'string' ? flags.session : undefined,
           allowPrivileged: flags['allow-privileged'] === true,
+          allowedUploadDirs,
           authToken,
           routinesFile,
         })
@@ -815,6 +844,7 @@ async function main() {
       headless: flags.headless === true,
       session: typeof flags.session === 'string' ? flags.session : undefined,
       allowPrivileged: flags['allow-privileged'] === true,
+      allowedUploadDirs,
       authToken,
       routinesFile,
     });

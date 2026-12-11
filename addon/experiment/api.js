@@ -36,10 +36,14 @@ const ACTOR_NAME = 'AgentNative';
 const RESOURCE_HOST = 'floorp-agent-native';
 const PROTECTED_PREF_PREFIX = 'extensions.agentNative.';
 const ALLOWED_ADDON_DIRS_PREF = 'extensions.agentNative.allowedAddonDirs';
+const ALLOWED_UPLOAD_DIRS_PREF = 'extensions.agentNative.allowedUploadDirs';
 const DIRECT_HOST_CONFIG_PREF = 'extensions.agentNative.directHostConfig';
 const MAX_DIRECT_READ_BYTES = 1024 * 1024;
 const MAX_DIRECT_QUEUE_BYTES = 4 * 1024 * 1024;
 const MAX_DIRECT_QUEUE_ITEMS = 64;
+const MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024;
+const MAX_UPLOAD_FILES = 10;
 
 function encodeUtf8Bytes(str) {
   if (typeof TextEncoder === 'function') {
@@ -119,11 +123,11 @@ function writePrefTyped(name, value) {
   }
 }
 
-function getAllowedAddonRoots() {
-  if (Services.prefs.getPrefType(ALLOWED_ADDON_DIRS_PREF) !== Services.prefs.PREF_STRING) {
+function getAllowedDirRootsFromPref(prefName) {
+  if (Services.prefs.getPrefType(prefName) !== Services.prefs.PREF_STRING) {
     return [];
   }
-  const raw = Services.prefs.getStringPref(ALLOWED_ADDON_DIRS_PREF, '').trim();
+  const raw = Services.prefs.getStringPref(prefName, '').trim();
   if (!raw) return [];
   // Prefer JSON array encoding so legitimate directory names containing ';' or trailing spaces are preserved verbatim!
   if (raw.startsWith('[')) {
@@ -136,6 +140,14 @@ function getAllowedAddonRoots() {
     }
   }
   return raw.split(';').map(s => s.trim()).filter(Boolean);
+}
+
+function getAllowedAddonRoots() {
+  return getAllowedDirRootsFromPref(ALLOWED_ADDON_DIRS_PREF);
+}
+
+function getAllowedUploadRoots() {
+  return getAllowedDirRootsFromPref(ALLOWED_UPLOAD_DIRS_PREF);
 }
 
 function validateAddonInstallPath(filePath, temporary) {
@@ -244,6 +256,99 @@ function validateLocalRegularFile(filePath, label, options = {}) {
   return file;
 }
 
+function validateUploadFilePath(filePath) {
+  const file = validateLocalRegularFile(filePath, 'Upload filePath', { allowSymlink: false });
+  const roots = getAllowedUploadRoots();
+  if (roots.length === 0) {
+    throw new Error(`File upload blocked: set string pref "${ALLOWED_UPLOAD_DIRS_PREF}" (or launch with --allow-upload-dir) to trusted local directories first`);
+  }
+  const isWin = String(Services.appinfo?.OS ?? '') === 'WINNT';
+  const sep = isWin ? '\\' : '/';
+  const norm = (p) => {
+    const raw = String(p);
+    if (isWin) return raw.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+    return raw === '/' ? '/' : raw.replace(/\/+$/, '');
+  };
+  const canonicalPath = norm(file.path);
+  const inAllowedRoot = roots.some((root) => {
+    try {
+      const rf = new FileUtils.File(root);
+      if (rf.exists() && rf.isSymlink()) return false;
+      rf.normalize();
+      if (!rf.exists() || !rf.isDirectory()) return false;
+      const base = norm(rf.path);
+      if (!base) return false;
+      if (!isWin && base === '/') return canonicalPath.startsWith('/');
+      return canonicalPath === base || canonicalPath.startsWith(`${base}${sep}`);
+    } catch {
+      return false;
+    }
+  });
+  if (!inAllowedRoot) {
+    throw new Error('Upload filePath is outside operator-configured allowedUploadDirs');
+  }
+  if (file.fileSize > MAX_UPLOAD_FILE_BYTES) {
+    throw new Error(`Upload file "${file.leafName}" (${file.fileSize}B) exceeds max file size (${MAX_UPLOAD_FILE_BYTES}B)`);
+  }
+  return file;
+}
+
+function inferMimeTypeForFile(file) {
+  try {
+    const mimeSvc = Cc['@mozilla.org/mime;1']?.getService(Ci.nsIMIMEService);
+    if (mimeSvc) {
+      const detected = mimeSvc.getTypeFromFile(file);
+      if (detected) return String(detected);
+    }
+  } catch {}
+  const leaf = String(file.leafName ?? '').toLowerCase();
+  const ext = leaf.includes('.') ? leaf.split('.').pop() : '';
+  const map = {
+    txt: 'text/plain',
+    csv: 'text/csv',
+    json: 'application/json',
+    md: 'text/markdown',
+    html: 'text/html',
+    xml: 'application/xml',
+    pdf: 'application/pdf',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    svg: 'image/svg+xml',
+    zip: 'application/zip',
+  };
+  return map[ext] ?? 'application/octet-stream';
+}
+
+async function readBoundedLocalFileBytes(file, maxBytes) {
+  if (file.fileSize > maxBytes) {
+    throw new Error(`Upload file "${file.leafName}" (${file.fileSize}B) exceeds max file size (${maxBytes}B)`);
+  }
+  if (typeof globalThis.IOUtils?.read === 'function') {
+    const bytes = await globalThis.IOUtils.read(file.path, { maxBytes: maxBytes + 1 });
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`Upload file "${file.leafName}" exceeds max file size (${maxBytes}B)`);
+    }
+    return bytes;
+  }
+  const fis = Cc['@mozilla.org/network/file-input-stream;1'].createInstance(Ci.nsIFileInputStream);
+  const bis = Cc['@mozilla.org/binaryinputstream;1'].createInstance(Ci.nsIBinaryInputStream);
+  fis.init(file, 0x01 /* PR_RDONLY */, 0o444, 0);
+  bis.setInputStream(fis);
+  try {
+    const avail = bis.available();
+    if (avail > maxBytes) {
+      throw new Error(`Upload file "${file.leafName}" (${avail}B) exceeds max file size (${maxBytes}B)`);
+    }
+    return new Uint8Array(bis.readByteArray(avail));
+  } finally {
+    try { bis.close(); } catch {}
+    try { fis.close(); } catch {}
+  }
+}
+
 function readDirectHostConfig() {
   if (Services.prefs.getPrefType(DIRECT_HOST_CONFIG_PREF) !== Services.prefs.PREF_STRING) {
     return null;
@@ -278,6 +383,20 @@ function readDirectHostConfig() {
     }
     routinesFile = rf;
   }
+  let allowedUploadDirs = [];
+  if (Array.isArray(parsed.allowedUploadDirs)) {
+    const isWin = String(Services.appinfo?.OS ?? '') === 'WINNT';
+    for (const rawDir of parsed.allowedUploadDirs) {
+      if (typeof rawDir !== 'string' || !rawDir.trim() || rawDir.includes('\0')) continue;
+      const d = rawDir.trim();
+      const isAbs = isWin ? /^[A-Za-z]:[\\/]/.test(d) : d.startsWith('/');
+      const segs = isWin ? d.split(/[\\/]/) : d.split('/');
+      if (/^(?:\\\\|\/\/)/.test(d) || !isAbs || segs.includes('..')) {
+        throw new Error('directHostConfig.allowedUploadDirs entries must be absolute local paths without traversal');
+      }
+      allowedUploadDirs.push(d);
+    }
+  }
   const allowPrivileged = parsed.allowPrivileged === true;
   return {
     nodePath: nodeFile.path,
@@ -286,6 +405,7 @@ function readDirectHostConfig() {
     session,
     allowPrivileged,
     routinesFile,
+    allowedUploadDirs,
   };
 }
 
@@ -494,6 +614,52 @@ this.agentNative = class extends ExtensionAPI {
           }
         },
 
+        uploadFilesToTab: async (tabId, ref, files, options = {}) => {
+          if (typeof ref !== 'string' || !ref.trim()) {
+            throw new Error('page.upload requires a non-empty @eN ref targeting <input type="file">');
+          }
+          if (!Array.isArray(files) || files.length === 0) {
+            throw new Error('page.upload requires a non-empty array of local file paths');
+          }
+          if (files.length > MAX_UPLOAD_FILES) {
+            throw new Error(`page.upload supports at most ${MAX_UPLOAD_FILES} files per call`);
+          }
+          // Pre-validate EVERY file path and cumulative byte ceiling BEFORE reading any bytes!
+          const validated = [];
+          let totalBytes = 0;
+          for (const filePath of files) {
+            const file = validateUploadFilePath(filePath);
+            totalBytes += file.fileSize;
+            if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+              throw new Error(`Total upload size (${totalBytes}B) exceeds ceiling (${MAX_UPLOAD_TOTAL_BYTES}B)`);
+            }
+            validated.push(file);
+          }
+          const payloads = [];
+          for (const file of validated) {
+            const bytes = await readBoundedLocalFileBytes(file, MAX_UPLOAD_FILE_BYTES);
+            payloads.push({
+              name: String(file.leafName || 'upload.bin'),
+              mimeType: inferMimeTypeForFile(file),
+              lastModified: Number(file.lastModifiedTime || Date.now()),
+              size: bytes.byteLength,
+              bytes,
+            });
+          }
+          const nativeTab = getNativeTab(tabId);
+          const browser = nativeTab.linkedBrowser;
+          const windowGlobal = browser?.browsingContext?.currentWindowGlobal;
+          if (!windowGlobal) {
+            throw new Error(`Tab ${tabId} has no active WindowGlobal (may be discarded or loading)`);
+          }
+          const actor = windowGlobal.getActor(ACTOR_NAME);
+          return actor.sendQuery('AgentNative:Upload', {
+            ref: ref.trim(),
+            files: payloads,
+            ...(options && typeof options === 'object' ? options : {}),
+          });
+        },
+
         getPref: async (name) => ({ name, ...readPrefTyped(name) }),
 
         setPref: async (name, value) => {
@@ -629,6 +795,9 @@ this.agentNative = class extends ExtensionAPI {
           const args = [cfg.cliPath, 'native-host', '--session', cfg.session];
           if (cfg.allowPrivileged) args.push('--allow-privileged');
           if (cfg.routinesFile) args.push('--routines-file', cfg.routinesFile);
+          for (const dir of cfg.allowedUploadDirs ?? []) {
+            args.push('--allow-upload-dir', dir);
+          }
           // Pass FLOORP_AGENT_READY_FILE ONLY to the initial startup host; strip it on reconnects
           // because the launcher deletes readyDir after startup (otherwise replacement hosts would hit ENOENT/EEXIST!)
           const spawnOpts = {

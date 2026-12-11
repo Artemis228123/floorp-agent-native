@@ -73,7 +73,9 @@ const METHOD_CAPABILITY = Object.freeze({
   [METHODS.PAGE_PEEK_SNAPSHOT]: CAPABILITIES.READ,
   [METHODS.PAGE_DIFF]: CAPABILITIES.READ,
   [METHODS.PAGE_RAW_HTML]: CAPABILITIES.READ,
+  [METHODS.PAGE_SCREENSHOT]: CAPABILITIES.READ,
   [METHODS.PAGE_ACT]: CAPABILITIES.ACT,
+  [METHODS.PAGE_UPLOAD]: CAPABILITIES.ACT,
   [METHODS.PAGE_WAIT_FOR]: CAPABILITIES.READ,
   [METHODS.CONTAINERS_LIST]: CAPABILITIES.CONTAINERS,
   [METHODS.CONTAINERS_CREATE]: CAPABILITIES.CONTAINERS,
@@ -216,6 +218,7 @@ export function createCapabilityPolicy(granted = SAFE_DEFAULT_CAPABILITIES, opti
   const readOnlyPrefs = Boolean(options.readOnlyPrefs);
   const allowRawHtml = options.allowRawHtml ?? true;
   const allowedAddonDirs = Array.isArray(options.allowedAddonDirs) ? [...options.allowedAddonDirs] : [];
+  const allowedUploadDirs = Array.isArray(options.allowedUploadDirs) ? [...options.allowedUploadDirs] : [];
 
   const isContainerAllowed = (storeId) => {
     if (!allowedContainerIds) return true;
@@ -272,6 +275,9 @@ export function createCapabilityPolicy(granted = SAFE_DEFAULT_CAPABILITIES, opti
     },
     getAllowedAddonDirs() {
       return [...allowedAddonDirs];
+    },
+    getAllowedUploadDirs() {
+      return [...allowedUploadDirs];
     },
     listCapabilities() {
       return [...allowed];

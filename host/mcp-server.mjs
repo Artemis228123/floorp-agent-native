@@ -16,7 +16,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'browser_snapshot',
     description: 'Return compact interactive ARIA tree with deterministic short-lived refs (@e1, @e2...) and fail-fast visibility/occlusion diagnostics.',
-    inputSchema: { type: 'object', required: ['tabId'], properties: { tabId: { type: 'integer' }, maxNodes: { type: 'integer' } } },
+    inputSchema: { type: 'object', required: ['tabId'], properties: { tabId: { type: 'integer' }, maxNodes: { type: 'integer' }, includeHidden: { type: 'boolean' } } },
   },
   {
     name: 'browser_diff',
@@ -29,9 +29,70 @@ export const MCP_TOOLS = Object.freeze([
     inputSchema: { type: 'object', required: ['tabId'], properties: { tabId: { type: 'integer' }, maxChars: { type: 'integer' } } },
   },
   {
+    name: 'browser_screenshot',
+    description: 'Capture a bounded viewport, clipped rect, or full-page screenshot via native Gecko captureTab (works on background tabs without stealing focus) and return MCP image content plus dimensions.',
+    inputSchema: {
+      type: 'object',
+      required: ['tabId'],
+      properties: {
+        tabId: { type: 'integer' },
+        format: { type: 'string', enum: ['jpeg', 'png'] },
+        quality: { type: 'integer' },
+        scale: { type: 'number' },
+        fullPage: { type: 'boolean' },
+        maxBytes: { type: 'integer' },
+        rect: {
+          type: 'object',
+          properties: {
+            x: { type: 'integer' },
+            y: { type: 'integer' },
+            width: { type: 'integer' },
+            height: { type: 'integer' },
+          },
+        },
+      },
+    },
+  },
+  {
     name: 'browser_act',
-    description: 'Perform click, fill, select, check, uncheck, pressKey, or scroll on a @eN ref; fails loudly if stale, hidden, disabled, or modal-obscured.',
-    inputSchema: { type: 'object', required: ['tabId', 'action'], properties: { tabId: { type: 'integer' }, ref: { type: 'string' }, action: { type: 'string' }, value: { type: 'string' }, key: { type: 'string' }, deltaY: { type: 'integer' }, expectedVersion: { type: 'integer' } } },
+    description: 'Perform click, doubleClick, hover, fill, select, check, uncheck, pressKey, scroll, clickAt (x,y), or dragAndDrop (ref->targetRef or fromX,fromY->toX,toY); fails loudly if stale, hidden, disabled, or modal-obscured.',
+    inputSchema: {
+      type: 'object',
+      required: ['tabId', 'action'],
+      properties: {
+        tabId: { type: 'integer' },
+        ref: { type: 'string' },
+        targetRef: { type: 'string' },
+        action: { type: 'string', enum: ['click', 'doubleClick', 'hover', 'fill', 'select', 'check', 'uncheck', 'pressKey', 'scroll', 'clickAt', 'dragAndDrop'] },
+        value: { type: 'string' },
+        key: { type: 'string' },
+        deltaY: { type: 'integer' },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        fromX: { type: 'number' },
+        fromY: { type: 'number' },
+        toX: { type: 'number' },
+        toY: { type: 'number' },
+        button: { type: 'integer' },
+        clickCount: { type: 'integer' },
+        steps: { type: 'integer' },
+        expectedVersion: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'browser_upload',
+    description: 'Attach one or more local files from operator-allowlisted upload directories (--allow-upload-dir) to a @eN <input type="file"> control (deny-by-default; rejects symlinks, traversal, and paths outside allowedUploadDirs).',
+    inputSchema: {
+      type: 'object',
+      required: ['tabId', 'ref', 'files'],
+      properties: {
+        tabId: { type: 'integer' },
+        ref: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } },
+        expectedVersion: { type: 'integer' },
+      },
+    },
   },
   {
     name: 'browser_tabs',
@@ -182,7 +243,9 @@ function mapToolToRpc(toolName, args = {}) {
     case 'browser_snapshot': return [METHODS.PAGE_SNAPSHOT, cleanParams];
     case 'browser_diff': return [METHODS.PAGE_DIFF, cleanParams];
     case 'browser_raw_html': return [METHODS.PAGE_RAW_HTML, cleanParams];
+    case 'browser_screenshot': return [METHODS.PAGE_SCREENSHOT, cleanParams];
     case 'browser_act': return [METHODS.PAGE_ACT, cleanParams];
+    case 'browser_upload': return [METHODS.PAGE_UPLOAD, cleanParams];
     case 'browser_wait': return [METHODS.PAGE_WAIT_FOR, cleanParams];
     case 'browser_run_agent': return [METHODS.AGENT_RUN, cleanParams];
     default: {
@@ -245,6 +308,19 @@ export function createMcpHandler(runtime) {
           result: {
             isError: true,
             content: [{ type: 'text', text: JSON.stringify(rpcRes.error) }],
+          },
+        };
+      }
+      if (rpcMethod === METHODS.PAGE_SCREENSHOT && rpcRes.result && typeof rpcRes.result.data === 'string') {
+        const { data, mimeType, ...meta } = rpcRes.result;
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [
+              { type: 'image', data, mimeType: mimeType || 'image/jpeg' },
+              { type: 'text', text: JSON.stringify(meta, null, 2) },
+            ],
           },
         };
       }
