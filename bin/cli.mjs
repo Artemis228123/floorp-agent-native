@@ -41,7 +41,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const UI_DIR = path.join(REPO_ROOT, 'ui');
 
-const BOOLEAN_FLAGS = new Set(['json', 'no-open', 'allow-privileged', 'headless', 'help']);
+const BOOLEAN_FLAGS = new Set(['json', 'no-open', 'allow-privileged', 'headless', 'help', 'auto-launch']);
 
 export function parseArgs(argv) {
   const args = argv.slice(2);
@@ -191,18 +191,118 @@ export function resolveRoutinesFileFlag(flags) {
   return flags['routines-file'].trim();
 }
 
+function computeRpcTimeoutMs(msg) {
+  const requested = Number(msg?.params?.timeoutMs ?? 0);
+  const waitMs = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 120_000) : 0;
+  return Math.max(30_000, waitMs + 10_000);
+}
+
 function createRemoteRuntimeProxy(endpoint, authToken = undefined) {
   return {
     handleJsonRpc(msg) {
-      return sendIpcRequest(endpoint, msg, { authToken });
+      return sendIpcRequest(endpoint, msg, { authToken, timeoutMs: computeRpcTimeoutMs(msg) });
     },
     async invoke(method, params = {}) {
-      const reply = await sendIpcRequest(endpoint, { jsonrpc: '2.0', id: Date.now(), method, params }, { authToken });
+      const msg = { jsonrpc: '2.0', id: Date.now(), method, params };
+      const reply = await sendIpcRequest(endpoint, msg, { authToken, timeoutMs: computeRpcTimeoutMs(msg) });
       if (reply.error) throw new Error(reply.error.message);
       return reply.result;
     },
     getHumanHandoffs() {
       return [];
+    },
+  };
+}
+
+/**
+ * Lazy on-demand Gecko launcher proxy for stdio MCP clients.
+ * `initialize` and `tools/list` never spawn a browser; the first real browser_* tool call
+ * launches an isolated Floorp/Firefox ESR instance with an ephemeral per-process session token
+ * and reuses it until close() or unexpected browser exit.
+ */
+export function createAutoLaunchRuntimeProxy(options = {}, launchFn = launchGeckoBrowser, sendFn = sendIpcRequest) {
+  let launched = null;
+  let launchPromise = null;
+  let closed = false;
+
+  async function ensureLaunched() {
+    if (closed) {
+      throw new Error('MCP browser proxy is shutting down');
+    }
+    if (launched) return launched;
+    if (launchPromise) return launchPromise;
+
+    const sessionToken = options.authToken || randomBytes(24).toString('hex');
+    const session = options.session || `mcp-${process.pid}-${randomBytes(4).toString('hex')}`;
+    const p = Promise.resolve().then(() => launchFn({
+      repoRoot: options.repoRoot ?? REPO_ROOT,
+      browser: options.browser,
+      binaryPath: options.binaryPath,
+      profileDir: options.profileDir,
+      headless: options.headless !== false,
+      session,
+      allowPrivileged: Boolean(options.allowPrivileged),
+      authToken: sessionToken,
+      routinesFile: options.routinesFile,
+    }));
+    launchPromise = p;
+    try {
+      const instance = await p;
+      if (closed) {
+        await instance.close?.().catch(() => {});
+        throw new Error('MCP browser proxy closed during browser startup');
+      }
+      launched = instance;
+      if (typeof instance.onExit === 'function') {
+        instance.onExit(() => {
+          if (launched === instance) launched = null;
+        });
+      }
+      return instance;
+    } finally {
+      if (launchPromise === p) launchPromise = null;
+    }
+  }
+
+  return {
+    async handleJsonRpc(msg) {
+      try {
+        const live = await ensureLaunched();
+        return await sendFn(live.endpoint, msg, {
+          authToken: live.authToken,
+          timeoutMs: computeRpcTimeoutMs(msg),
+        });
+      } catch (err) {
+        return createErrorResponse(
+          msg?.id ?? null,
+          ERROR_CODES.INTERNAL_ERROR,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    async invoke(method, params = {}) {
+      const msg = { jsonrpc: '2.0', id: Date.now(), method, params };
+      const reply = await this.handleJsonRpc(msg);
+      if (reply.error) throw new Error(reply.error.message);
+      return reply.result;
+    },
+    getHumanHandoffs() {
+      return [];
+    },
+    async close() {
+      closed = true;
+      const pending = launchPromise;
+      const current = launched;
+      launched = null;
+      if (current) {
+        await current.close?.().catch(() => {});
+      }
+      if (pending) {
+        try {
+          const late = await pending;
+          await late?.close?.().catch(() => {});
+        } catch {}
+      }
     },
   };
 }
@@ -599,13 +699,41 @@ async function main() {
   }
 
   if (cmd === 'mcp') {
-    const runtime = flags.connect
-      ? createRemoteRuntimeProxy(String(flags.connect), authToken)
-      : new FloorpNativeRuntime({ policy, routinesFile });
+    if (flags['auto-launch'] === true && flags.connect) {
+      throw new Error('Cannot combine --auto-launch with --connect');
+    }
+    const runtime = flags['auto-launch'] === true
+      ? createAutoLaunchRuntimeProxy({
+          repoRoot: REPO_ROOT,
+          browser: typeof flags.browser === 'string' ? flags.browser : undefined,
+          binaryPath: typeof flags.binary === 'string' ? flags.binary : undefined,
+          profileDir: typeof flags.profile === 'string' ? flags.profile : undefined,
+          headless: flags.headless !== false,
+          session: typeof flags.session === 'string' ? flags.session : undefined,
+          allowPrivileged: flags['allow-privileged'] === true,
+          authToken,
+          routinesFile,
+        })
+      : flags.connect
+        ? createRemoteRuntimeProxy(String(flags.connect), authToken)
+        : new FloorpNativeRuntime({ policy, routinesFile });
     const handleMcp = createMcpHandler(runtime);
     const decoder = new StringDecoder('utf8');
     let buf = '';
-    process.stdin.on('data', async (chunk) => {
+    const dispatchLine = (line) => {
+      void (async () => {
+        try {
+          const msg = JSON.parse(line);
+          const reply = await handleMcp(msg);
+          if (reply !== undefined) {
+            process.stdout.write(`${JSON.stringify(reply)}\n`);
+          }
+        } catch (err) {
+          process.stdout.write(`${JSON.stringify(createErrorResponse(null, ERROR_CODES.PARSE_ERROR, err instanceof Error ? err.message : 'Invalid JSON'))}\n`);
+        }
+      })();
+    };
+    process.stdin.on('data', (chunk) => {
       buf += decoder.write(chunk);
       if (Buffer.byteLength(buf, 'utf8') > MAX_IPC_LINE_BYTES) {
         buf = '';
@@ -617,17 +745,18 @@ async function main() {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        try {
-          const msg = JSON.parse(line);
-          const reply = await handleMcp(msg);
-          if (reply !== undefined) {
-            process.stdout.write(`${JSON.stringify(reply)}\n`);
-          }
-        } catch (err) {
-          process.stdout.write(`${JSON.stringify(createErrorResponse(null, ERROR_CODES.PARSE_ERROR, err instanceof Error ? err.message : 'Invalid JSON'))}\n`);
-        }
+        dispatchLine(line);
       }
     });
+    const shutdown = async () => {
+      if (typeof runtime.close === 'function') {
+        await runtime.close().catch(() => {});
+      }
+      process.exit(0);
+    };
+    process.stdin.once('end', shutdown);
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
     return;
   }
 
@@ -726,7 +855,7 @@ async function main() {
     '  node bin/cli.mjs serve [--port 0] [--connect <pipe>] [--routines-file <p>]    Control & Token-Savings Workbench',
     '  node bin/cli.mjs native-host [--session live] [--allow-privileged] [--routines-file <p>] Live Native Messaging <-> IPC broker',
     '  node bin/cli.mjs daemon [--session default] [--allow-privileged] [--routines-file <p>]   Warm local IPC daemon (offline simulator)',
-    '  node bin/cli.mjs mcp [--connect <pipe>] [--token <t>] [--routines-file <p>]   MCP JSON-RPC 2.0 stdio server',
+    '  node bin/cli.mjs mcp [--auto-launch --browser floorp --headless | --connect <pipe>] MCP JSON-RPC 2.0 stdio server',
     '  node bin/cli.mjs rpc <method> [json] [--connect <pipe>]                       Invoke a single RPC on a live IPC daemon',
     '  node bin/cli.mjs doctor [--connect <pipe>] [--json]                           Check files, launchers, and live IPC health',
     '  node bin/cli.mjs install-plan [--write-dir <dir>]                             Preview or stage Floorp/ESR attachment files',

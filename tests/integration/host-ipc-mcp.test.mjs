@@ -5,7 +5,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { startWorkbenchServer } from '../../bin/cli.mjs';
+import { createAutoLaunchRuntimeProxy, parseArgs, startWorkbenchServer } from '../../bin/cli.mjs';
 import { FloorpNativeRuntime } from '../../host/browser-simulator.mjs';
 import { defaultIpcEndpoint, sendIpcRequest, startIpcDaemon } from '../../host/ipc-server.mjs';
 import { createMcpHandler } from '../../host/mcp-server.mjs';
@@ -199,4 +199,64 @@ test('End-to-end IPC daemon (with authToken), Native Messaging bridge, MCP 2.0 c
   assert.ok(Array.isArray(doctor.checks) && doctor.checks.length >= 4);
 
   assert.equal(daemon.getActiveClientCount(), 0, 'all closed IPC sockets must be cleaned up');
+});
+
+test('MCP auto-launch proxy is lazy, coalesces concurrent first calls, recovers after exit, and cleans up on close', async () => {
+  const parsed = parseArgs(['node', 'bin/cli.mjs', 'mcp', '--auto-launch', '--browser', 'floorp', '--headless']);
+  assert.equal(parsed.cmd, 'mcp');
+  assert.equal(parsed.flags['auto-launch'], true);
+  assert.equal(parsed.flags.browser, 'floorp');
+  assert.equal(parsed.flags.headless, true);
+
+  let launches = 0;
+  let closes = 0;
+  let exitCb = null;
+  const fakeLaunch = async (opts) => {
+    launches++;
+    assert.ok(typeof opts.authToken === 'string' && opts.authToken.length >= 32, 'ephemeral authToken generated');
+    assert.equal(opts.headless, true);
+    await new Promise(r => setTimeout(r, 20));
+    return {
+      endpoint: `pipe://fake-${launches}`,
+      authToken: opts.authToken,
+      onExit(cb) { exitCb = cb; },
+      async close() { closes++; },
+    };
+  };
+  const fakeSend = async (endpoint, msg, opts) => ({
+    jsonrpc: '2.0',
+    id: msg.id,
+    result: { endpoint, method: msg.method, hasToken: Boolean(opts.authToken), timeoutMs: opts.timeoutMs },
+  });
+
+  const proxy = createAutoLaunchRuntimeProxy({ browser: 'floorp', headless: true }, fakeLaunch, fakeSend);
+  const mcp = createMcpHandler(proxy);
+
+  // initialize + tools/list must NOT launch a browser
+  const initRes = await mcp({ jsonrpc: '2.0', id: 1, method: 'initialize' });
+  assert.equal(initRes.result.serverInfo.name, 'floorp-agent-native');
+  const listRes = await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  assert.ok(listRes.result.tools.length >= 15);
+  assert.equal(launches, 0, 'initialize/tools/list must stay lazy');
+
+  // Two concurrent tool calls must coalesce into ONE single browser launch
+  const [c1, c2] = await Promise.all([
+    mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'browser_tabs', arguments: { op: 'list' } } }),
+    mcp({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'browser_containers', arguments: { op: 'list' } } }),
+  ]);
+  assert.equal(launches, 1, 'concurrent calls must share one launch');
+  assert.equal(JSON.parse(c1.result.content[0].text).endpoint, 'pipe://fake-1');
+  assert.equal(JSON.parse(c2.result.content[0].text).endpoint, 'pipe://fake-1');
+
+  // Unexpected browser exit triggers clean re-launch on the next call
+  exitCb({ code: 1, signal: null });
+  const c3 = await mcp({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'browser_wait', arguments: { tabId: 1, timeoutMs: 25000 } } });
+  assert.equal(launches, 2, 'must re-launch after browser exit');
+  const p3 = JSON.parse(c3.result.content[0].text);
+  assert.equal(p3.endpoint, 'pipe://fake-2');
+  assert.equal(p3.timeoutMs, 35000, 'wait timeout must propagate to IPC call');
+
+  await proxy.close();
+  await proxy.close();
+  assert.equal(closes, 1, 'close() must be idempotent');
 });

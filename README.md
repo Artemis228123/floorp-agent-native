@@ -36,7 +36,20 @@ On PowerShell, set the secret with `$env:FLOORP_AGENT_TOKEN = node -e "console.l
 
 ### Connect an MCP Client
 
-Pass the token through `env` instead of CLI `args` so it stays out of process listings. Omit `--connect` to run against the offline simulator; on macOS/Linux point `--connect` at `$XDG_RUNTIME_DIR/floorp-agent-native/live.sock` (or `~/.local/state/floorp-agent-native/live.sock`).
+For zero-setup live browsing (no second terminal required), pass `--auto-launch --browser floorp --headless`: the MCP server answers `initialize` and `tools/list` immediately with zero browser overhead, launches an isolated live Floorp instance with an ephemeral per-process session token on the first `browser_*` call, and shuts it down when the client disconnects:
+
+```json
+{
+  "mcpServers": {
+    "floorp-agent-native": {
+      "command": "node",
+      "args": ["/path/to/floorp-agent-native/bin/cli.mjs", "mcp", "--auto-launch", "--browser", "floorp", "--headless"]
+    }
+  }
+}
+```
+
+Or connect to an already-running `launch` session (pass the token through `env`, never CLI `args`, so it stays out of process listings; omit both `--auto-launch` and `--connect` to run against the offline simulator):
 
 ```json
 {
