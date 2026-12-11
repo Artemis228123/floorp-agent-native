@@ -875,7 +875,7 @@ async function handleRpc(req) {
       }
       case 'page.waitFor': {
         tabLastActivity.set(params.tabId, Date.now());
-        const waitRes = await browser.agentNative.queryTabActor(params.tabId, 'AgentNative:WaitFor', params);
+        const waitRes = await runWaitForAcrossNavigations(params.tabId, params);
         if (waitRes && waitRes.ok === false) {
           const code = ACTION_ERROR_CODES[waitRes.code] ?? -32013;
           return { jsonrpc: '2.0', id, error: { code, message: waitRes.error ?? 'Wait condition timed out', data: { code: waitRes.code, elapsedMs: waitRes.elapsedMs } } };
@@ -1494,6 +1494,190 @@ function createTabReadyWaiter(tabId, targetUrl, waitUntil = 'load', timeoutMs = 
   });
 
   return { promise, cancel: cancelFn };
+}
+
+function isCrossDocWaitTransient(waitRes, err) {
+  if (waitRes && waitRes.ok === false) {
+    return waitRes.navigated === true
+      || /Page navigated or destroyed while waiting/i.test(String(waitRes.error ?? ''));
+  }
+  if (err) {
+    const msg = String(err?.message ?? err);
+    if (/Unknown tabId/i.test(msg)) return false;
+    return /destroyed before query|Actor .* destroyed|no active WindowGlobal|Message manager disconnected|WindowGlobal .* destroyed/i.test(msg);
+  }
+  return false;
+}
+
+function waitForCrossDocumentReady(tabId, prevUrl, maxWaitMs) {
+  if (maxWaitMs <= 0) {
+    return Promise.resolve({ ready: false, reason: 'timeout' });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    let settleTimer = null;
+
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      browser.tabs.onRemoved.removeListener(onRemoved);
+      if (browser.tabs.onUpdated) {
+        browser.tabs.onUpdated.removeListener(onTabUpdated);
+      }
+      if (browser.webNavigation?.onDOMContentLoaded) {
+        browser.webNavigation.onDOMContentLoaded.removeListener(onDcl);
+      }
+      if (browser.webNavigation?.onCompleted) {
+        browser.webNavigation.onCompleted.removeListener(onCompleted);
+      }
+      if (browser.webNavigation?.onErrorOccurred) {
+        browser.webNavigation.onErrorOccurred.removeListener(onNavErr);
+      }
+      resolve(outcome);
+    };
+
+    const onRemoved = (tid) => {
+      if (tid === tabId) finish({ ready: false, reason: 'closed' });
+    };
+    const onTabUpdated = (tid, changeInfo, tab) => {
+      if (tid === tabId && changeInfo?.status === 'complete') {
+        finish({ ready: true, reason: 'tab_complete', url: tab?.url ?? '' });
+      }
+    };
+    const onDcl = (details) => {
+      if (details.tabId === tabId && details.frameId === 0) {
+        finish({ ready: true, reason: 'domcontentloaded', url: details.url ?? '' });
+      }
+    };
+    const onCompleted = (details) => {
+      if (details.tabId === tabId && details.frameId === 0) {
+        finish({ ready: true, reason: 'complete', url: details.url ?? '' });
+      }
+    };
+    const onNavErr = (details) => {
+      if (details.tabId !== tabId || details.frameId !== 0) return;
+      const errStr = String(details.error ?? '');
+      if (/2152398850|NS_BINDING_ABORTED|ABORT/i.test(errStr)) return;
+      finish({ ready: true, reason: 'nav_error', url: details.url ?? '' });
+    };
+
+    // Register listeners BEFORE querying tabs.get so zero fast transitions can race!
+    browser.tabs.onRemoved.addListener(onRemoved);
+    if (browser.tabs.onUpdated) {
+      browser.tabs.onUpdated.addListener(onTabUpdated);
+    }
+    if (browser.webNavigation?.onDOMContentLoaded) {
+      browser.webNavigation.onDOMContentLoaded.addListener(onDcl);
+    }
+    if (browser.webNavigation?.onCompleted) {
+      browser.webNavigation.onCompleted.addListener(onCompleted);
+    }
+    if (browser.webNavigation?.onErrorOccurred) {
+      browser.webNavigation.onErrorOccurred.addListener(onNavErr);
+    }
+
+    timer = setTimeout(() => finish({ ready: false, reason: 'timeout' }), maxWaitMs);
+
+    browser.tabs.get(tabId)
+      .then((tab) => {
+        if (settled) return;
+        if (!tab) {
+          finish({ ready: false, reason: 'closed' });
+          return;
+        }
+        if (tab.status !== 'loading') {
+          if (prevUrl && tab.url && tab.url !== prevUrl) {
+            finish({ ready: true, reason: 'already_navigated', url: tab.url });
+            return;
+          }
+          settleTimer = setTimeout(() => finish({ ready: true, reason: 'settle', url: tab.url ?? '' }), Math.min(120, maxWaitMs));
+        }
+      })
+      .catch(() => {
+        finish({ ready: false, reason: 'closed' });
+      });
+  });
+}
+
+async function runWaitForAcrossNavigations(tabId, params) {
+  const totalTimeoutMs = clampInt(params.timeoutMs, 5000, 50, 30_000);
+  const startMs = Date.now();
+  const deadline = startMs + totalTimeoutMs;
+  const MAX_NAV_RETRIES = 12;
+
+  for (let attempt = 0; attempt <= MAX_NAV_RETRIES; attempt++) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      return {
+        ok: false,
+        code: 'WAIT_TIMEOUT',
+        matched: false,
+        elapsedMs: Date.now() - startMs,
+        error: `Timed out after ${totalTimeoutMs}ms waiting for page condition`,
+      };
+    }
+
+    const beforeTab = await browser.tabs.get(tabId).catch(() => null);
+    if (!beforeTab) {
+      return {
+        ok: false,
+        code: 'WAIT_TIMEOUT',
+        matched: false,
+        elapsedMs: Date.now() - startMs,
+        error: `Tab ${tabId} was closed while waiting`,
+      };
+    }
+
+    const attemptTimeoutMs = Math.max(50, Math.min(30_000, remainingMs));
+    try {
+      const waitRes = await browser.agentNative.queryTabActor(tabId, 'AgentNative:WaitFor', {
+        ...params,
+        timeoutMs: attemptTimeoutMs,
+      });
+      if (!waitRes || waitRes.ok !== false) {
+        return { ...waitRes, elapsedMs: Date.now() - startMs };
+      }
+      if (!isCrossDocWaitTransient(waitRes, null) || attempt === MAX_NAV_RETRIES) {
+        return { ...waitRes, elapsedMs: Date.now() - startMs };
+      }
+    } catch (err) {
+      if (!isCrossDocWaitTransient(null, err) || attempt === MAX_NAV_RETRIES) {
+        throw err;
+      }
+    }
+
+    const waitBudget = deadline - Date.now();
+    if (waitBudget <= 0) break;
+
+    const navStep = await waitForCrossDocumentReady(tabId, beforeTab.url ?? '', waitBudget);
+    if (navStep.reason === 'closed') {
+      return {
+        ok: false,
+        code: 'WAIT_TIMEOUT',
+        matched: false,
+        elapsedMs: Date.now() - startMs,
+        error: `Tab ${tabId} was closed while waiting`,
+      };
+    }
+    if (navStep.reason === 'timeout') break;
+  }
+
+  return {
+    ok: false,
+    code: 'WAIT_TIMEOUT',
+    matched: false,
+    elapsedMs: Date.now() - startMs,
+    error: `Timed out after ${totalTimeoutMs}ms waiting for page condition`,
+  };
 }
 
 async function connectNativeHost() {

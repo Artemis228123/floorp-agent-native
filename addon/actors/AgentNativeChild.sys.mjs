@@ -119,6 +119,7 @@ export class AgentNativeChild extends JSWindowActorChild {
   #epoch = 0;
   #refToWeak = new Map(); // ref -> WeakRef<Element>
   #abort = new AbortController();
+  #pageHidden = false;
 
   #clearRefs() {
     this.#epoch++;
@@ -127,7 +128,10 @@ export class AgentNativeChild extends JSWindowActorChild {
 
   handleEvent(event) {
     if (event.type === 'pagehide') {
+      this.#pageHidden = true;
       this.#clearRefs();
+    } else if (event.type === 'pageshow') {
+      this.#pageHidden = false;
     }
   }
 
@@ -729,6 +733,16 @@ export class AgentNativeChild extends JSWindowActorChild {
    * on match, timeout, error, `pagehide`, or `didDestroy`.
    */
   #waitForCondition(options) {
+    if (this.#abort.signal.aborted || this.#pageHidden) {
+      return Promise.resolve({
+        ok: false,
+        code: 'WAIT_TIMEOUT',
+        navigated: true,
+        matched: false,
+        elapsedMs: 0,
+        error: 'Page navigated or destroyed while waiting',
+      });
+    }
     const doc = this.document;
     const win = this.contentWindow;
     const timeoutMs = clampInt(options.timeoutMs, 5000, 50, 30_000);
@@ -867,7 +881,7 @@ export class AgentNativeChild extends JSWindowActorChild {
       };
 
       const onAbort = () => {
-        finish({ ok: false, code: 'WAIT_TIMEOUT', matched: false, elapsedMs: Date.now() - startMs, error: 'Page navigated or destroyed while waiting' });
+        finish({ ok: false, code: 'WAIT_TIMEOUT', navigated: true, matched: false, elapsedMs: Date.now() - startMs, error: 'Page navigated or destroyed while waiting' });
       };
 
       const onLocationChange = () => {

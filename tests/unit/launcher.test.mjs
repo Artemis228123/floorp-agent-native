@@ -1022,3 +1022,148 @@ test('sendIpcRequest enforces mandatory mutual HMAC-SHA256 (rejects raw-token by
     rmSync(cleanedProfile, { recursive: true, force: true });
   }
 });
+
+test('addon/background.js page.waitFor follows cross-document navigations, handles actor destruction, real timeouts, and closed tabs with zero listener leaks', async () => {
+  const makeEvent = () => {
+    const set = new Set();
+    return {
+      addListener(fn) { set.add(fn); },
+      removeListener(fn) { set.delete(fn); },
+      emit(...args) { for (const fn of [...set]) fn(...args); },
+      size() { return set.size; },
+    };
+  };
+
+  let tabState = { id: 6, status: 'complete', url: 'https://news.ycombinator.com/' };
+  let tabExists = true;
+  let actorBehavior = null;
+
+  const mockBrowser = {
+    webRequest: {
+      onBeforeRequest: makeEvent(),
+      onBeforeSendHeaders: makeEvent(),
+      onBeforeRedirect: makeEvent(),
+      onHeadersReceived: makeEvent(),
+      onCompleted: makeEvent(),
+      onErrorOccurred: makeEvent(),
+    },
+    tabs: {
+      onRemoved: makeEvent(),
+      onUpdated: makeEvent(),
+      async get(id) {
+        if (!tabExists || id !== tabState.id) throw new Error(`Invalid tab ID: ${id}`);
+        return { ...tabState };
+      },
+    },
+    webNavigation: {
+      onBeforeNavigate: makeEvent(),
+      onCommitted: makeEvent(),
+      onDOMContentLoaded: makeEvent(),
+      onCompleted: makeEvent(),
+      onErrorOccurred: makeEvent(),
+    },
+    runtime: {
+      onMessage: makeEvent(),
+      connectNative() { throw new Error('offline unit mock'); },
+    },
+    agentNative: {
+      registerActors() { return new Promise(() => {}); },
+      async hasDirectHostConfig() { return false; },
+      async queryTabActor(tabId, messageName, payload) {
+        return actorBehavior(tabId, messageName, payload);
+      },
+    },
+  };
+
+  const bgCode = readFileSync(path.join(ROOT, 'addon', 'background.js'), 'utf8');
+  const sandbox = {
+    browser: mockBrowser,
+    TextEncoder,
+    TextDecoder,
+    URL,
+    setTimeout: (fn, ms) => {
+      const t = setTimeout(fn, ms);
+      t.unref?.();
+      return t;
+    },
+    clearTimeout,
+    console: { log() {}, error() {}, warn() {} },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(`${bgCode}\nthis.__handleRpc = handleRpc;`, sandbox);
+
+  const baselineDcl = mockBrowser.webNavigation.onDOMContentLoaded.size();
+  const baselineRemoved = mockBrowser.tabs.onRemoved.size();
+  const baselineUpdated = mockBrowser.tabs.onUpdated.size();
+
+  // 1. Old document fires pagehide (`navigated: true`), tab transitions to new document, waitFor matches on new doc!
+  let calls = 0;
+  actorBehavior = async (_tabId, _msg, payload) => {
+    calls++;
+    if (calls === 1) {
+      tabState = { id: 6, status: 'loading', url: 'https://news.ycombinator.com/newest' };
+      setTimeout(() => {
+        tabState = { id: 6, status: 'complete', url: 'https://news.ycombinator.com/newest' };
+        mockBrowser.webNavigation.onDOMContentLoaded.emit({ tabId: 6, frameId: 0, url: 'https://news.ycombinator.com/newest' });
+      }, 25);
+      return { ok: false, code: 'WAIT_TIMEOUT', navigated: true, matched: false, elapsedMs: 12, error: 'Page navigated or destroyed while waiting' };
+    }
+    assert.ok(payload.timeoutMs >= 50 && payload.timeoutMs <= 3000);
+    return { ok: true, matched: true, elapsedMs: 5, url: 'https://news.ycombinator.com/newest' };
+  };
+  const r1 = await sandbox.__handleRpc({ id: 1, method: 'page.waitFor', params: { tabId: 6, urlContains: 'newest', timeoutMs: 3000 } });
+  assert.equal(r1.error, undefined);
+  assert.equal(r1.result.matched, true);
+  assert.equal(r1.result.url, 'https://news.ycombinator.com/newest');
+  assert.equal(calls, 2);
+  assert.equal(mockBrowser.webNavigation.onDOMContentLoaded.size(), baselineDcl);
+  assert.equal(mockBrowser.tabs.onRemoved.size(), baselineRemoved);
+  assert.equal(mockBrowser.tabs.onUpdated.size(), baselineUpdated);
+
+  // 2. Actor destroyed mid-query rejection also retries cleanly once new document loads!
+  calls = 0;
+  tabState = { id: 6, status: 'loading', url: 'https://news.ycombinator.com/ask' };
+  actorBehavior = async () => {
+    calls++;
+    if (calls === 1) {
+      setTimeout(() => {
+        tabState = { id: 6, status: 'complete', url: 'https://news.ycombinator.com/ask' };
+        mockBrowser.webNavigation.onCompleted.emit({ tabId: 6, frameId: 0, url: 'https://news.ycombinator.com/ask' });
+      }, 20);
+      throw new Error("Actor 'AgentNative' destroyed before query 'AgentNative:WaitFor' was resolved");
+    }
+    return { ok: true, matched: true, elapsedMs: 2, url: 'https://news.ycombinator.com/ask' };
+  };
+  const r2 = await sandbox.__handleRpc({ id: 2, method: 'page.waitFor', params: { tabId: 6, urlContains: 'ask', timeoutMs: 3000 } });
+  assert.equal(r2.error, undefined);
+  assert.equal(r2.result.matched, true);
+  assert.equal(calls, 2);
+
+  // 3. Genuine non-navigation timeout returns immediately without extra retries
+  calls = 0;
+  actorBehavior = async () => {
+    calls++;
+    return { ok: false, code: 'WAIT_TIMEOUT', matched: false, elapsedMs: 60, error: 'Timed out after 60ms waiting for page condition' };
+  };
+  const r3 = await sandbox.__handleRpc({ id: 3, method: 'page.waitFor', params: { tabId: 6, textContains: 'never-appears', timeoutMs: 60 } });
+  assert.equal(r3.error.code, -32013);
+  assert.equal(calls, 1);
+
+  // 4. Tab closed while waiting for cross-document navigation aborts immediately and cleans up listeners
+  calls = 0;
+  tabState = { id: 6, status: 'loading', url: 'https://news.ycombinator.com/closing' };
+  actorBehavior = async () => {
+    calls++;
+    setTimeout(() => {
+      tabExists = false;
+      mockBrowser.tabs.onRemoved.emit(6);
+    }, 20);
+    return { ok: false, code: 'WAIT_TIMEOUT', navigated: true, matched: false, elapsedMs: 5, error: 'Page navigated or destroyed while waiting' };
+  };
+  const r4 = await sandbox.__handleRpc({ id: 4, method: 'page.waitFor', params: { tabId: 6, urlContains: 'closing', timeoutMs: 3000 } });
+  assert.equal(r4.error.code, -32013);
+  assert.match(r4.error.message, /was closed while waiting/i);
+  assert.equal(mockBrowser.webNavigation.onDOMContentLoaded.size(), baselineDcl);
+  assert.equal(mockBrowser.tabs.onRemoved.size(), baselineRemoved);
+  assert.equal(mockBrowser.tabs.onUpdated.size(), baselineUpdated);
+});

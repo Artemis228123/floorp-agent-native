@@ -96,6 +96,7 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(childActor, /MutationObserver/, 'child actor waitFor must use MutationObserver with disconnect cleanup');
   assert.match(childActor, /obs\.disconnect\(\)/, 'child actor waitFor must disconnect all MutationObservers on finish/abort');
   assert.match(childActor, /catch \(obsErr\)/, 'child actor waitFor must catch observe() exceptions and clean up listeners');
+  assert.match(childActor, /navigated:\s*true/, 'child actor waitFor must tag pagehide/abort transitions with navigated: true for cross-document retries');
 
   const bgSource = readFileSync(path.join(ROOT, 'addon', 'background.js'), 'utf8');
   assert.match(bgSource, /onHeadersReceived\.addListener/, 'background.js must attach StreamFilter in onHeadersReceived for non-3xx textual bodies');
@@ -132,6 +133,8 @@ test('Privileged Floorp/Gecko add-on manifest, Experiment schema, API, actors, a
   assert.match(bgSource, /waiter\.cancel\('update_failed'\)/, 'background.js must cancel navigation waiter if tabs.update throws');
   assert.match(bgSource, /hasDirectHostConfig/, 'background.js must auto-select direct host transport when configured');
   assert.match(bgSource, /extensions\.agentNative\./, 'background.js prefs.restore must skip protected control-plane prefs');
+  assert.match(bgSource, /async function runWaitForAcrossNavigations/, 'background.js page.waitFor must follow cross-document navigations cleanly');
+  assert.match(bgSource, /function waitForCrossDocumentReady/, 'background.js must wait for cross-document readiness before re-querying actors');
 
   const combined = `${apiSource}\n${childActor}\n${bgSource}`;
   assert.doesNotMatch(combined, /remote-debugging-port|DevToolsClient|CDPClient|solveCaptcha|bypassTurnstile/i);

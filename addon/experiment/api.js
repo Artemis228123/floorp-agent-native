@@ -451,6 +451,7 @@ this.agentNative = class extends ExtensionAPI {
               esModuleURI: `resource://${RESOURCE_HOST}/actors/AgentNativeChild.sys.mjs`,
               events: {
                 pagehide: { capture: true },
+                pageshow: { capture: true },
                 DOMContentLoaded: {},
               },
             },
